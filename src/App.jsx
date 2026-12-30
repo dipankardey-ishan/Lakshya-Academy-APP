@@ -15,6 +15,10 @@ export default function App() {
   const [profile, setProfile] = useState(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [statusLookup, setStatusLookup] = useState({ email:"", full_name:"" });
+  const [statusResult, setStatusResult] = useState(null);
+  const [statusError, setStatusError] = useState("");
+  const [statusBusy, setStatusBusy] = useState(false);
   const [tab, setTab] = useState("Overview");
   const [msg, setMsg] = useState("");
   const [admissionMsg, setAdmissionMsg] = useState("");
@@ -62,8 +66,15 @@ export default function App() {
   const [studentJoinedCourseIds, setStudentJoinedCourseIds] = useState([]);
   const [joiningCourseId, setJoiningCourseId] = useState(null);
   const [notices, setNotices] = useState([]);
-  const [courseForm, setCourseForm] = useState({ id:null, name:"", description:"", class_days:"Mon, Tue, Wed, Sat", start_time:"18:00", end_time:"20:00", subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat" });
+  const [courseForm, setCourseForm] = useState({ id:null, name:"", description:"", class_days:"Mon, Tue, Wed, Sat", start_time:"18:00", end_time:"20:00", fee:"0", subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat" });
   const [noticeForm, setNoticeForm] = useState({ id:null, title:"", body:"", notice_type:"admission", course_id:"", apply_enabled:false, published:true });
+  const [paymentTarget, setPaymentTarget] = useState(null);
+  const [paymentFile, setPaymentFile] = useState(null);
+  const [paymentUtr, setPaymentUtr] = useState("");
+  const [myPendingPayment, setMyPendingPayment] = useState(null);
+  const [adminPayments, setAdminPayments] = useState([]);
+  const [paymentBusy, setPaymentBusy] = useState(false);
+  const [paymentProofUrls, setPaymentProofUrls] = useState({});
 
   useEffect(() => {
     const timer = setInterval(() => setLiveClock(new Date()), 15000);
@@ -106,16 +117,12 @@ export default function App() {
       setMsg("Profile load error: " + (error?.message || "Profile not found"));
       return;
     }
-    if (data.approval_status !== "approved") {
-      const reason = data.approval_status === "rejected"
-        ? "Your admission request was rejected. Please contact the academy."
-        : "Your account is awaiting admin approval.";
-      await sb.auth.signOut();
-      setProfile(null);
-      setSession(null);
-      setMsg(reason);
+    if (data.approval_status === "rejected") {
+      setProfile(data);
+      setMsg("Your admission request was rejected. Please contact the academy.");
       return;
     }
+    // Pending students must remain signed in so they can upload their registration payment proof.
     setProfile(data);
     setMsg("");
   }, []);
@@ -218,7 +225,16 @@ export default function App() {
 
   const loadCourses = useCallback(async () => {
     if (!profile) return;
-    let courseQuery = sb.from("courses").select("id,name,description,class_days,start_time,end_time,active").order("name");
+    // Pending/rejected students must not query course_enrollments.
+    // This prevents RLS 401 errors and keeps LMS data hidden until approval.
+    if (profile.role === "student" && profile.approval_status !== "approved") {
+      setCourses([]);
+      setMyCourses([]);
+      setCourseApplications([]);
+      setStudentJoinedCourseIds([]);
+      return;
+    }
+    let courseQuery = sb.from("courses").select("id,name,description,class_days,start_time,end_time,active,fee").order("name");
     if (profile.role !== "admin") courseQuery = courseQuery.eq("active", true);
     const { data: courseRows, error: courseError } = await courseQuery;
     if (courseError) { setMsg("Course load error: " + courseError.message); return; }
@@ -279,6 +295,10 @@ export default function App() {
 
   const loadNotices = useCallback(async () => {
     if (!profile) return;
+    if (profile.role === "student" && profile.approval_status !== "approved") {
+      setNotices([]);
+      return;
+    }
     let query = sb.from("notices").select("id,title,body,notice_type,course_id,apply_enabled,published,created_at").order("created_at", { ascending:false });
     if (profile.role !== "admin") query = query.eq("published", true);
     const { data, error } = await query;
@@ -292,7 +312,7 @@ export default function App() {
     if (profile?.role !== "admin") return;
     setLoading(true); setMsg("");
     try {
-      const payload = { name:courseForm.name.trim(), description:courseForm.description.trim(), class_days:courseForm.class_days.split(",").map(x=>x.trim()).filter(Boolean), start_time:courseForm.start_time, end_time:courseForm.end_time, active:true };
+      const payload = { name:courseForm.name.trim(), description:courseForm.description.trim(), class_days:courseForm.class_days.split(",").map(x=>x.trim()).filter(Boolean), start_time:courseForm.start_time, end_time:courseForm.end_time, fee:Number(courseForm.fee || 0), active:true };
       let courseId = courseForm.id;
       if (courseId) {
         const { error } = await sb.from("courses").update(payload).eq("id", courseId);
@@ -314,7 +334,7 @@ export default function App() {
         if (linkError) throw linkError;
       }
       setSelectedCourseBatchIds([]);
-      setCourseForm({ id:null, name:"", description:"", class_days:"Mon, Tue, Wed, Sat", start_time:"18:00", end_time:"20:00", subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat" });
+      setCourseForm({ id:null, name:"", description:"", class_days:"Mon, Tue, Wed, Sat", start_time:"18:00", end_time:"20:00", fee:"0", subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat" });
       setMsg("Course saved successfully.");
       await loadCourses();
     } catch (error) { setMsg("Course save failed: " + error.message); }
@@ -379,16 +399,15 @@ export default function App() {
   }
 
   async function applyForCourse(courseId, noticeId = null) {
-    if (profile?.role !== "student") return;
+    if (profile?.role !== "student" || profile.approval_status !== "approved") return;
     setLoading(true); setMsg("");
-    const { error } = await sb.from("course_enrollments").insert({ student_id: profile.id, course_id: courseId, notice_id: noticeId, status: "pending" });
-    setLoading(false);
-    if (error) {
-      setMsg(error.code === "23505" ? "You have already applied for this course." : "Course application failed: " + error.message);
-      return;
-    }
-    setMsg("Course application submitted. Please wait for admin approval.");
-    await loadCourses();
+    try {
+      const result = await invoke({ action:"create_payment", purpose:"course", course_id:courseId, notice_id:noticeId });
+      setPaymentTarget({ id:result.payment_id, amount:result.amount, purpose:"course", course_id:courseId, course_name:courses.find(c=>c.id===courseId)?.name || "Course" });
+      setPaymentFile(null); setPaymentUtr(""); setTab("Payment");
+      setMsg("Course fee request created. Complete payment and upload proof.");
+    } catch (error) { setMsg("Course payment request failed: " + error.message); }
+    finally { setLoading(false); }
   }
 
   async function joinAllCourseBatches(courseId) {
@@ -473,9 +492,12 @@ export default function App() {
     if (session?.user?.id) loadProfile(session.user.id);
     else { setProfile(null); setBatches([]); setAllStudents([]); setStudents([]); setPending([]); }
   }, [session, loadProfile]);
-  useEffect(() => { if (profile) loadDashboard(); }, [profile, loadDashboard]);
-  useEffect(() => { if (profile) loadCourses(); }, [profile, loadCourses]);
-  useEffect(() => { if (profile) loadNotices(); }, [profile, loadNotices]);
+  useEffect(() => {
+    if (profile && !(profile.role === "student" && profile.approval_status !== "approved")) loadDashboard();
+    else if (profile?.role === "student") { setBatches([]); setAllStudents([]); setStudents([]); setPending([]); }
+  }, [profile, loadDashboard]);
+  useEffect(() => { if (profile && !(profile.role === "student" && profile.approval_status !== "approved")) loadCourses(); }, [profile, loadCourses]);
+  useEffect(() => { if (profile && !(profile.role === "student" && profile.approval_status !== "approved")) loadNotices(); }, [profile, loadNotices]);
   useEffect(() => { if (profile && ["admin","teacher"].includes(profile.role)) loadAttendance(); }, [profile, selectedBatch, classDate, loadAttendance]);
 
   async function login(e) {
@@ -487,31 +509,123 @@ export default function App() {
     if (error) setMsg(error.message);
     else setMsg("Login successful. Checking account approval...");
   }
+  async function checkApplicationStatus(e) {
+    e.preventDefault();
+    setStatusBusy(true); setStatusError(""); setStatusResult(null);
+    try {
+      const result = await invoke({
+        action:"check_status",
+        email:statusLookup.email.trim().toLowerCase(),
+        full_name:statusLookup.full_name.trim()
+      });
+      setStatusResult(result);
+    } catch (err) {
+      setStatusError(err.message || "Could not check status. Please try again.");
+    } finally { setStatusBusy(false); }
+  }
+
   async function logout() {
     await sb.auth.signOut();
     setSession(null); setProfile(null); setTab("Overview");
   }
   async function publicRegister(e) {
-    e.preventDefault();
-    setLoading(true);
-    setAdmissionMsg("");
-    setAdmissionSuccess(false);
-
+    e.preventDefault(); setLoading(true); setAdmissionMsg(""); setAdmissionSuccess(false);
     try {
-      const result = await invoke({ action: "public_register", ...reg });
+      const result = await invoke({ action:"public_register", ...reg });
+      // Sign in immediately so the new pending student can upload their proof.
+      const { error: loginError } = await sb.auth.signInWithPassword({ email:reg.email.trim(), password:reg.password });
+      if (loginError) throw new Error("Account created, but automatic sign-in failed. Please sign in using your new credentials. " + loginError.message);
+      setPaymentTarget({ id:result.payment_id, amount:result.amount || 50, purpose:"registration", course_id:null, course_name:"Registration Fee" });
+      setPaymentFile(null); setPaymentUtr("");
       setAdmissionSuccess(true);
-      setAdmissionMsg(
-        result?.message ||
-        "Admission request submitted successfully. Please wait for admin approval."
-      );
+      setAdmissionMsg("Your account has been created. Pay ₹50 and upload the payment screenshot with UTR to submit your admission request.");
+      setMsg("");
       setReg({ full_name:"", address:"", email:"", password:"", batch_id:"" });
     } catch (err) {
-      setAdmissionSuccess(false);
-      setAdmissionMsg("Submission failed: " + (err.message || "Please try again."));
-    } finally {
-      setLoading(false);
-    }
+      setAdmissionSuccess(false); setAdmissionMsg("Submission failed: " + (err.message || "Please try again."));
+    } finally { setLoading(false); }
   }
+
+  async function submitPaymentProof(e) {
+    e.preventDefault();
+    if (!paymentTarget?.id || !paymentFile || !paymentUtr.trim() || !session?.user?.id) {
+      setMsg("Choose the payment screenshot and enter the UTR number."); return;
+    }
+    setPaymentBusy(true); setMsg("");
+    try {
+      if (!paymentFile.type.startsWith("image/")) throw new Error("Please upload an image screenshot.");
+      if (paymentFile.size > 5 * 1024 * 1024) throw new Error("Screenshot must be 5 MB or smaller.");
+      const path = `${session.user.id}/${paymentTarget.id}/${Date.now()}-${paymentFile.name.replace(/[^a-zA-Z0-9._-]/g,"_")}`;
+      const { error:uploadError } = await sb.storage.from("payment-proofs").upload(path, paymentFile, { upsert:false, contentType:paymentFile.type });
+      if (uploadError) throw uploadError;
+      try {
+        await invoke({ action:"submit_payment_proof", payment_id:paymentTarget.id, screenshot_path:path, utr_number:paymentUtr.trim() });
+      } catch (error) {
+        await sb.storage.from("payment-proofs").remove([path]);
+        throw error;
+      }
+      // The pending-payment status panel below already displays the 48-hour message.
+      // Clear the transient message so the same confirmation is not shown twice.
+      setMsg("");
+      setPaymentTarget(null); setPaymentFile(null); setPaymentUtr("");
+      await loadMyPendingPayment();
+    } catch (error) { setMsg("Payment submission failed: " + error.message); }
+    finally { setPaymentBusy(false); }
+  }
+
+  const loadMyPendingPayment = useCallback(async () => {
+    if (!profile || profile.role !== "student") return;
+    const { data, error } = await sb.from("student_payments").select("id,purpose,course_id,amount,utr_number,status,submitted_at,rejection_reason,screenshot_path").eq("student_id",profile.id).in("status",["pending","rejected"]).order("submitted_at",{ascending:false}).limit(1);
+    if (error) { setMsg("Payment status load failed: " + error.message); return; }
+    const latest = data?.[0] || null;
+    setMyPendingPayment(latest);
+    if (latest?.status === "pending" && !latest.screenshot_path) {
+      setPaymentTarget({ id:latest.id, amount:latest.amount, purpose:latest.purpose, course_id:latest.course_id, course_name:latest.purpose === "registration" ? "Registration Fee" : "Course Fee" });
+    } else if (!latest || latest.screenshot_path) {
+      setPaymentTarget(current => current?.purpose === "registration" && latest?.screenshot_path ? null : current);
+    }
+  }, [profile]);
+
+  const loadAdminPayments = useCallback(async () => {
+    if (profile?.role !== "admin") return;
+    const { data, error } = await sb.from("student_payments").select("id,student_id,purpose,course_id,amount,utr_number,screenshot_path,status,submitted_at").eq("status","pending").order("submitted_at",{ascending:true});
+    if (error) { setMsg("Pending payments load failed: " + error.message); return; }
+    const ids = [...new Set((data || []).map(row=>row.student_id))];
+    const { data:people, error:peopleError } = ids.length ? await sb.from("profiles").select("id,full_name,address,roll_no").in("id",ids) : {data:[],error:null};
+    if (peopleError) { setMsg("Payment student details failed: " + peopleError.message); return; }
+    const peopleMap = Object.fromEntries((people || []).map(person=>[person.id,person]));
+    const rows = (data || []).map(row=>({...row,student:peopleMap[row.student_id] || null}));
+    setAdminPayments(rows);
+    const urls = {};
+    for (const row of rows) {
+      if (!row.screenshot_path) continue;
+      const { data:urlData } = await sb.storage.from("payment-proofs").createSignedUrl(row.screenshot_path, 300);
+      if (urlData?.signedUrl) urls[row.id] = urlData.signedUrl;
+    }
+    setPaymentProofUrls(urls);
+  }, [profile]);
+
+  // Register these effects after the callbacks are initialized to avoid
+  // accessing their const bindings during component initialization.
+  useEffect(() => {
+    if (profile?.role === "student") loadMyPendingPayment();
+  }, [profile, loadMyPendingPayment]);
+
+  useEffect(() => {
+    if (profile?.role === "admin") loadAdminPayments();
+  }, [profile, loadAdminPayments]);
+
+  async function reviewPayment(paymentId, decision) {
+    if (profile?.role !== "admin") return;
+    setLoading(true); setMsg("");
+    try {
+      const result = await invoke({ action:"review_payment", payment_id:paymentId, decision });
+      setMsg(result.message || `Payment ${decision}.`);
+      await loadAdminPayments(); await loadDashboard(); await loadCourses();
+    } catch (error) { setMsg("Payment review failed: " + error.message); }
+    finally { setLoading(false); }
+  }
+
   async function createBatch(e) {
     e.preventDefault();
     if (profile?.role !== "admin") return;
@@ -650,8 +764,7 @@ export default function App() {
   async function reviewAdmission(student_id, decision) {
     setLoading(true);
     try {
-      const result = await invoke({ action:"review_registration", student_id, decision });
-      setMsg(result.message || `Registration ${decision}.`);
+      throw new Error("Registration approval must be completed from Pending Payments using the payment review action.");
       await loadDashboard();
     } catch (err) { setMsg(err.message); }
     finally { setLoading(false); }
@@ -763,8 +876,9 @@ export default function App() {
 
   if (!sb) return <main className="panel"><h2>Supabase configuration missing</h2><p>Check .env.local.</p></main>;
   if (!session) return <>
+    <style>{`@media (max-width: 760px) { .auth-layout { grid-template-columns: 1fr !important; } .auth-layout .status-panel form { grid-template-columns: 1fr !important; } .auth-layout .status-panel form button { width: 100%; } }`}</style>
     <header><b>🎯 LAKSHYA LMS</b><span>Learn • Practice • Achieve</span></header>
-    <main className="auth-layout">
+    <main className="auth-layout" style={{display:"grid",gridTemplateColumns:"minmax(280px, 0.85fr) minmax(360px, 1.15fr)",alignItems:"start",gap:"24px",maxWidth:"1120px",margin:"28px auto",padding:"0 20px"}}>
       <section className="hero">
         <h1>Academy Management</h1><p>Live classes · Attendance · Notes · Tests</p>
         <form onSubmit={login}>
@@ -777,7 +891,7 @@ export default function App() {
       </section>
       <section className="panel admission-panel">
         <h2>Student Admission</h2>
-        <p>Submit your admission request. Your account will be activated after admin approval.</p>
+        <p>Register first, then pay the ₹50 registration fee and upload your payment proof.</p>
         <form onSubmit={publicRegister}>
           <label>Full name<input value={reg.full_name} onChange={e=>setReg({...reg,full_name:e.target.value})} required /></label>
           <label>Address<textarea value={reg.address} onChange={e=>setReg({...reg,address:e.target.value})} required /></label>
@@ -787,7 +901,7 @@ export default function App() {
             <option value="">Choose batch</option>
             {batchesForAdmission.map(b=><option key={b.id} value={b.id}>{b.name} — {b.subject}</option>)}
           </select></label>
-          <button className="primary" disabled={loading || !batchesForAdmission.length}>{loading ? "Submitting..." : "Submit Admission"}</button>
+          <button className="primary" disabled={loading || !batchesForAdmission.length}>{loading ? "Creating account..." : "Continue to ₹50 Payment"}</button>
           {!batchesForAdmission.length && (
             <p className="small-muted">
               {publicBatchError
@@ -804,11 +918,30 @@ export default function App() {
               <strong>{admissionSuccess ? "✓ Request received" : "⚠ Please check"}</strong>
               <span>{admissionMsg}</span>
               {admissionSuccess && (
-                <small>Your account is not active yet. You can sign in after the academy admin approves your request.</small>
+                <small>You are signed in for payment submission only. LMS access will be enabled after the academy admin approves your payment.</small>
               )}
             </div>
           )}
         </form>
+      </section>
+      <section className="panel status-panel" style={{gridColumn:"1 / -1",width:"100%",maxWidth:"760px",justifySelf:"center",boxSizing:"border-box",marginTop:"0",padding:"22px 26px"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:"16px",flexWrap:"wrap",marginBottom:"12px"}}>
+          <div><h2 style={{marginBottom:"6px"}}>Check Admission Status</h2><p style={{margin:0}}>Track your admission request using the same details you submitted.</p></div>
+          <span style={{fontSize:"12px",fontWeight:700,letterSpacing:".04em",padding:"7px 11px",borderRadius:"999px",background:"#eef2ff",color:"#263b70"}}>APPLICATION TRACKER</span>
+        </div>
+        <form onSubmit={checkApplicationStatus} style={{display:"grid",gridTemplateColumns:"1fr 1fr auto",alignItems:"end",gap:"14px"}}>
+          <label>Email / Gmail<input type="email" value={statusLookup.email} onChange={e=>setStatusLookup({...statusLookup,email:e.target.value})} required /></label>
+          <label>Full name<input value={statusLookup.full_name} onChange={e=>setStatusLookup({...statusLookup,full_name:e.target.value})} required /></label>
+          <button className="primary" disabled={statusBusy} style={{height:"42px",whiteSpace:"nowrap"}}>{statusBusy ? "Checking..." : "Check Status"}</button>
+        </form>
+        {statusError && <p className="notice" role="alert">{statusError}</p>}
+        {statusResult && <div className="admission-feedback admission-success" role="status" aria-live="polite">
+          <strong>{statusResult.status === "approved" ? "✓ Admission Approved" : statusResult.status === "rejected" ? "Admission Rejected" : "Under Process"}</strong>
+          <span>{statusResult.message}</span>
+          {statusResult.status === "approved" && <small>Welcome to Lakshya Competitive Academy. You can now log in using your existing account details and view available courses.</small>}
+          {statusResult.status === "rejected" && <small>Please contact the academy regarding the next steps for your payment.</small>}
+          {statusResult.payments?.length > 0 && <div className="status-payment-list">{statusResult.payments.map((item,i)=><p key={item.id || i}><b>{item.purpose === "registration" ? "Registration payment" : "Course payment"}</b>{item.course_name ? ` — ${item.course_name}` : ""}: {item.status === "approved" ? "Approved" : item.status === "rejected" ? "Rejected" : "Under Process"}</p>)}</div>}
+        </div>}
       </section>
     </main>
     <footer>Lakshya Competitive Academy</footer>
@@ -816,6 +949,17 @@ export default function App() {
 
   if (loading && !profile) return <main className="panel">Loading account...</main>;
   if (!profile) return <main className="panel"><h2>Account status</h2><p>{msg || "Profile not found. Ask the admin for assistance."}</p><button onClick={logout}>Logout</button></main>;
+
+  if (profile.role === "student" && profile.approval_status !== "approved") return <>
+    <header><b>🎯 LAKSHYA LMS</b><span>Learn • Practice • Achieve</span></header>
+    <main><section className="panel payment-panel"><div className="dashboard-top"><div><h2>Admission Payment</h2><p>Welcome, {profile.full_name}</p></div><button onClick={logout}>Logout</button></div>
+      <p>Your admission is pending. Complete the ₹50 registration payment and submit the proof. LMS access will be enabled after admin approval.</p>
+      <img className="payment-qr-image" src="/payment-qr.png" alt="Lakshya Academy PhonePe payment QR code" />
+      <h3>Registration Fee: ₹50</h3>
+      {paymentTarget?.id ? <form className="form-grid" onSubmit={submitPaymentProof}><label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label><label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required placeholder="Enter UTR number" /></label><button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button></form> : myPendingPayment?.status === "pending" ? <p className="notice">Payment proof received. Please wait up to 48 hours for admin approval.</p> : myPendingPayment?.status === "rejected" ? <p className="notice">Previous payment was rejected: {myPendingPayment.rejection_reason || "Please contact the academy admin."}</p> : <p>Payment request is being prepared. Refresh this page shortly or contact the academy.</p>}
+      {msg && <p className="notice" role="status">{msg}</p>}
+    </section></main><footer>Lakshya Competitive Academy</footer>
+  </>;
 
   const isAdmin = profile.role === "admin";
   const isStaff = ["admin","teacher"].includes(profile.role);
@@ -827,7 +971,7 @@ export default function App() {
     ? ["Overview","Batches","Courses","Notice","Students","User Management","Admissions","Attendance","Live Class","Notes","Tests","Fees"]
     : profile.role === "teacher"
       ? ["Overview","Batches","Students","User Management","Attendance","Live Class","Notes","Tests"]
-      : ["Overview","Batches","Notice","Live Class","Notes","Tests","Apply New Course"];
+      : ["Overview","Batches","Notice","Live Class","Notes","Tests","Apply New Course","Payment"];
 
   return <>
     <header><b>🎯 LAKSHYA LMS</b><span>Learn • Practice • Achieve</span></header>
@@ -862,7 +1006,7 @@ export default function App() {
           const existing = myCourses.find(item=>item.course_id === course.id);
           return <article className="course-card course-featured" key={course.id}>
             <div className="course-card-top"><span className="course-kicker">COMPLETE PREPARATION</span><span className="course-status course-status-open">Admission Open</span></div>
-            <h3>{course.name}</h3><p>{course.description}</p>
+            <h3>{course.name}</h3><p>{course.description}</p><p><b>Course fee:</b> ₹{Number(course.fee || 0).toFixed(2)}</p>
             <div className="course-schedule"><div><span>Class days</span><b>{(course.class_days || []).join(", ")}</b></div><div><span>Class time</span><b>{course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</b></div></div>
             <h4>Included subjects</h4><div className="course-subject-list">{course.subjects.map((subject,index)=><div key={subject.id}><b>{String(index+1).padStart(2,"0")}</b><span>{subject.subject_name}</span><small>{subject.class_day}</small></div>)}</div>
             {course.assigned_batches?.length > 0 && <div className="course-joined-batches"><b>Course batches:</b>{course.assigned_batches.map(batch=><span key={batch.id}>{batch.name} · {batch.subject} · {batch.class_days?.join(", ")} · {batch.start_time?.slice(0,5)}–{batch.end_time?.slice(0,5)}</span>)}</div>}
@@ -870,6 +1014,12 @@ export default function App() {
           </article>;
         })}</div> : <p className="empty-attendance">No courses are currently open for admission.</p>}
       </>}
+
+      {tab==="Payment" && profile.role === "student" && <section className="payment-panel">
+        <h3>Course Payment</h3>
+        {paymentTarget?.id ? <><p><b>{paymentTarget.course_name}</b> · Amount: ₹{Number(paymentTarget.amount).toFixed(2)}</p><img className="payment-qr-image" src="/payment-qr.png" alt="PhonePe payment QR code"/><form className="form-grid" onSubmit={submitPaymentProof}><label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label><label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required /></label><button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button></form></> : <p>No active payment request. Select a course from Apply New Course to begin.</p>}
+        {myPendingPayment && <p className="small-muted">Latest payment status: {myPendingPayment.status}</p>}
+      </section>}
 
       {tab==="Courses" && isAdmin && <>
         <div className="course-page-intro"><span className="course-kicker">ADMIN COURSE CONTROL</span><h3>{courseForm.id ? "Edit Course" : "Create New Course"}</h3><p>Create a course once, add its subjects and timetable, then link it to an admission notice.</p></div>
@@ -879,12 +1029,13 @@ export default function App() {
           <label>Class days<input value={courseForm.class_days} onChange={e=>setCourseForm({...courseForm,class_days:e.target.value})} placeholder="Mon, Tue, Wed, Sat" /></label>
           <label>Start time<input type="time" value={courseForm.start_time} onChange={e=>setCourseForm({...courseForm,start_time:e.target.value})} required /></label>
           <label>End time<input type="time" value={courseForm.end_time} onChange={e=>setCourseForm({...courseForm,end_time:e.target.value})} required /></label>
+          <label>Course fee (₹)<input type="number" min="1" step="0.01" value={courseForm.fee} onChange={e=>setCourseForm({...courseForm,fee:e.target.value})} required /></label>
           <label className="full-width-field">Subjects (one per line: Subject|Day)<textarea rows="5" value={courseForm.subjects} onChange={e=>setCourseForm({...courseForm,subjects:e.target.value})} placeholder={'Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat'} /></label>
           <div className="full-width-field course-batch-assignment"><h4>Assign batches to this course (Admin only)</h4><p className="small-muted">Students will join every selected batch with one click after course approval.</p><div className="course-batch-checkbox-grid">{(profile.role === "admin" ? batches : []).map(batch=><label key={batch.id}><input type="checkbox" checked={selectedCourseBatchIds.includes(batch.id)} onChange={e=>setSelectedCourseBatchIds(old=>e.target.checked?[...old,batch.id]:old.filter(id=>id!==batch.id))}/><span>{batch.name} · {batch.subject} · {(batch.class_days||[]).join(", ")} · {batch.start_time?.slice(0,5)}–{batch.end_time?.slice(0,5)}</span></label>)}</div>{!batches.length && <p className="small-muted">Create a batch first, then assign it here.</p>}</div>
           <div className="inline-actions"><button className="primary" disabled={loading}>{courseForm.id ? "Update Course" : "Create Course"}</button>{courseForm.id && <button type="button" onClick={()=>setCourseForm({id:null,name:"",description:"",class_days:"Mon, Tue, Wed, Sat",start_time:"18:00",end_time:"20:00",subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat"})}>Cancel Edit</button>}</div>
         </form>
         <h3>Existing Courses</h3>
-        <div className="course-grid">{courses.map(course=><article className="course-card" key={course.id}><div className="course-card-top"><span className="course-kicker">COURSE</span><span className={`course-status ${course.active?"course-status-open":"course-status-rejected"}`}>{course.active?"Active":"Inactive"}</span></div><h3>{course.name}</h3><p className="course-enrolled-count"><b>{course.enrolled_count || 0}</b><span>Students joined</span></p><p>{course.description}</p><p><b>Days:</b> {(course.class_days||[]).join(", ")}</p><p><b>Time:</b> {course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</p><div className="course-subject-pills">{(course.subjects||[]).map(subject=><span key={subject.id}>{subject.subject_name} · {subject.class_day}</span>)}</div><div className="inline-actions"><button type="button" onClick={()=>{setCourseForm({id:course.id,name:course.name,description:course.description||"",class_days:(course.class_days||[]).join(", "),start_time:course.start_time?.slice(0,5)||"18:00",end_time:course.end_time?.slice(0,5)||"20:00",subjects:(course.subjects||[]).map(x=>`${x.subject_name}|${x.class_day}`).join("\n")});setSelectedCourseBatchIds((course.assigned_batches||[]).map(batch=>batch.id));window.scrollTo({top:0,behavior:"smooth"});}}>Edit</button><button type="button" className="danger" onClick={()=>deleteCourse(course)}>Delete</button></div></article>)}</div>
+        <div className="course-grid">{courses.map(course=><article className="course-card" key={course.id}><div className="course-card-top"><span className="course-kicker">COURSE</span><span className={`course-status ${course.active?"course-status-open":"course-status-rejected"}`}>{course.active?"Active":"Inactive"}</span></div><h3>{course.name}</h3><p><b>Course fee:</b> ₹{Number(course.fee || 0).toFixed(2)}</p><p className="course-enrolled-count"><b>{course.enrolled_count || 0}</b><span>Students joined</span></p><p>{course.description}</p><p><b>Days:</b> {(course.class_days||[]).join(", ")}</p><p><b>Time:</b> {course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</p><div className="course-subject-pills">{(course.subjects||[]).map(subject=><span key={subject.id}>{subject.subject_name} · {subject.class_day}</span>)}</div><div className="inline-actions"><button type="button" onClick={()=>{setCourseForm({id:course.id,name:course.name,description:course.description||"",class_days:(course.class_days||[]).join(", "),start_time:course.start_time?.slice(0,5)||"18:00",end_time:course.end_time?.slice(0,5)||"20:00",fee:String(course.fee ?? 0),subjects:(course.subjects||[]).map(x=>`${x.subject_name}|${x.class_day}`).join("\n")});setSelectedCourseBatchIds((course.assigned_batches||[]).map(batch=>batch.id));window.scrollTo({top:0,behavior:"smooth"});}}>Edit</button><button type="button" className="danger" onClick={()=>deleteCourse(course)}>Delete</button></div></article>)}</div>
       </>}
 
       {tab==="Notice" && <>
@@ -962,18 +1113,37 @@ export default function App() {
       </>}
 
       {tab==="Admissions" && isAdmin && <>
-        <h3>Pending Admission Requests</h3>
-        {pending.length ? pending.map(r=><article key={r.student_id}>
-          <b>{r.profiles?.full_name || "Student"}</b><p>{r.profiles?.address || "No address"} </p>
-          <p>Requested batch: {batches.find(b=>b.id===r.batch_id)?.name || r.batch_id}</p>
-          <div className="inline-actions"><button className="primary" disabled={loading} onClick={()=>reviewAdmission(r.student_id,"approved")}>Approve</button><button className="danger" disabled={loading} onClick={()=>reviewAdmission(r.student_id,"rejected")}>Reject</button></div>
-        </article>) : <p className="empty-attendance">No pending admission requests.</p>}
-        <h3>Course Applications</h3>
-        {courseApplications.length ? courseApplications.map(application=><article key={application.id}>
-          <b>{application.student?.full_name || "Student"}</b><p>Roll No.: {application.student?.roll_no || "Not assigned"}</p><p>Course: {application.course?.name || "Course"}</p>
-          <div className="inline-actions"><button className="primary" disabled={loading} onClick={()=>reviewCourseApplication(application.id,"approved")}>Approve Course</button><button className="danger" disabled={loading} onClick={()=>reviewCourseApplication(application.id,"rejected")}>Reject</button></div>
-        </article>) : <p className="empty-attendance">No pending course applications.</p>}
-      </>}
+        <h3>Pending Registration & Course Payments</h3>
+        {adminPayments.length ? adminPayments.map(payment=><article className="payment-review-card" key={payment.id}>
+          <b>{payment.student?.full_name || "Student"}</b>
+          <p>Roll No.: {payment.student?.roll_no || "Not assigned"} · {payment.student?.address || "Address not added"}</p>
+          <p><b>Purpose:</b> {payment.purpose === "registration" ? "Registration Fee" : "Course Fee"}</p>
+          <p><b>Amount:</b> ₹{Number(payment.amount).toFixed(2)} · <b>UTR:</b> {payment.utr_number || "Not supplied"}</p>
+          <p><b>Submitted:</b> {payment.submitted_at ? new Date(payment.submitted_at).toLocaleString() : "—"}</p>
+          {paymentProofUrls[payment.id] ? <a href={paymentProofUrls[payment.id]} target="_blank" rel="noreferrer"><img
+              className="payment-proof-preview"
+              src={paymentProofUrls[payment.id]}
+              alt="Student payment proof"
+              loading="lazy"
+              style={{
+                display: "block",
+                width: "100%",
+                maxWidth: "320px",
+                maxHeight: "220px",
+                height: "auto",
+                objectFit: "contain",
+                objectPosition: "left center",
+                borderRadius: "10px",
+                border: "1px solid #e5e7eb",
+                background: "#f8fafc",
+                margin: "12px 0"
+              }}
+            /></a> : <p className="small-muted">Screenshot is unavailable or could not be opened.</p>}
+          <div className="inline-actions"><button className="primary" disabled={loading || !paymentProofUrls[payment.id]} onClick={()=>reviewPayment(payment.id,"approved")}>Approve Payment</button><button className="danger" disabled={loading} onClick={()=>reviewPayment(payment.id,"rejected")}>Reject Payment</button></div>
+        </article>) : <p className="empty-attendance">No pending payments.</p>}
+        <h3>Legacy Course Applications</h3>
+        {courseApplications.length ? courseApplications.map(application=><article key={application.id}><b>{application.student?.full_name || "Student"}</b><p>Course: {application.course?.name || "Course"}</p><p className="small-muted">These applications were created before course-payment integration. Review payment requests above for new applications.</p></article>) : <p className="empty-attendance">No legacy course applications.</p>}
+      </>} 
 
       {tab==="Students" && (isAdmin || profile.role==="teacher") && <>
         <div className="student-heading-row">
