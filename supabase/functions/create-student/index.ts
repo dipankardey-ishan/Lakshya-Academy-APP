@@ -210,7 +210,17 @@ Deno.serve(async (req) => {
       .select("id,purpose,course_id,status")
       .eq("student_id", student.id)
       .order("created_at", { ascending: false });
-    if (paymentError) return json({ error: "Could not load payment status." }, 500);
+    if (paymentError) {
+      // Keep the public response generic, but write the actual database error
+      // to Supabase Edge Function logs for diagnosis.
+      console.error("check_status: student_payments query failed", {
+        code: paymentError.code,
+        message: paymentError.message,
+        details: paymentError.details,
+        hint: paymentError.hint,
+      });
+      return json({ error: "Could not load payment status. Please contact the academy." }, 500);
+    }
 
     const courseIds = [...new Set((payments || []).map((p: any) => p.course_id).filter(Boolean))];
     let courseNames: Record<string, string> = {};

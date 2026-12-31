@@ -43,6 +43,9 @@ export default function App() {
   const [editingBatchId, setEditingBatchId] = useState(null);
   const [showArchivedBatches, setShowArchivedBatches] = useState(false);
   const [archivedBatches, setArchivedBatches] = useState([]);
+  const [showArchivedCourses, setShowArchivedCourses] = useState(false);
+  const [rejectionTarget, setRejectionTarget] = useState(null);
+  const [rejectionReason, setRejectionReason] = useState("");
   const [batchStudents, setBatchStudents] = useState([]);
   const [batchStudentsTarget, setBatchStudentsTarget] = useState(null);
   const [batchStudentsBusy, setBatchStudentsBusy] = useState(false);
@@ -65,6 +68,7 @@ export default function App() {
   const [selectedCourseBatchIds, setSelectedCourseBatchIds] = useState([]);
   const [studentJoinedCourseIds, setStudentJoinedCourseIds] = useState([]);
   const [joiningCourseId, setJoiningCourseId] = useState(null);
+  const [courseDetailsTarget, setCourseDetailsTarget] = useState(null);
   const [notices, setNotices] = useState([]);
   const [courseForm, setCourseForm] = useState({ id:null, name:"", description:"", class_days:"Mon, Tue, Wed, Sat", start_time:"18:00", end_time:"20:00", fee:"0", subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat" });
   const [noticeForm, setNoticeForm] = useState({ id:null, title:"", body:"", notice_type:"admission", course_id:"", apply_enabled:false, published:true });
@@ -72,7 +76,13 @@ export default function App() {
   const [paymentFile, setPaymentFile] = useState(null);
   const [paymentUtr, setPaymentUtr] = useState("");
   const [myPendingPayment, setMyPendingPayment] = useState(null);
+  const [myRejectedPayments, setMyRejectedPayments] = useState([]);
   const [adminPayments, setAdminPayments] = useState([]);
+  const [rejectedPayments, setRejectedPayments] = useState([]);
+  const [returnedPayments, setReturnedPayments] = useState([]);
+  const [refundQrUrls, setRefundQrUrls] = useState({});
+  const [refundFile, setRefundFile] = useState(null);
+  const [refundBusy, setRefundBusy] = useState(false);
   const [paymentBusy, setPaymentBusy] = useState(false);
   const [paymentProofUrls, setPaymentProofUrls] = useState({});
 
@@ -234,7 +244,7 @@ export default function App() {
       setStudentJoinedCourseIds([]);
       return;
     }
-    let courseQuery = sb.from("courses").select("id,name,description,class_days,start_time,end_time,active,fee").order("name");
+    let courseQuery = sb.from("courses").select("id,name,description,class_days,start_time,end_time,active,fee,archived_at").order("name");
     if (profile.role !== "admin") courseQuery = courseQuery.eq("active", true);
     const { data: courseRows, error: courseError } = await courseQuery;
     if (courseError) { setMsg("Course load error: " + courseError.message); return; }
@@ -312,7 +322,7 @@ export default function App() {
     if (profile?.role !== "admin") return;
     setLoading(true); setMsg("");
     try {
-      const payload = { name:courseForm.name.trim(), description:courseForm.description.trim(), class_days:courseForm.class_days.split(",").map(x=>x.trim()).filter(Boolean), start_time:courseForm.start_time, end_time:courseForm.end_time, fee:Number(courseForm.fee || 0), active:true };
+      const payload = { name:courseForm.name.trim(), description:courseForm.description.trim(), class_days:courseForm.class_days.split(",").map(x=>x.trim()).filter(Boolean), start_time:courseForm.start_time, end_time:courseForm.end_time, fee:Number(courseForm.fee || 0), active:true, archived_at:null };
       let courseId = courseForm.id;
       if (courseId) {
         const { error } = await sb.from("courses").update(payload).eq("id", courseId);
@@ -343,16 +353,23 @@ export default function App() {
 
   async function deleteCourse(course) {
     if (profile?.role !== "admin") return;
-    if (!window.confirm(`Delete course ${course.name}? Existing applications/enrollments will prevent deletion.`)) return;
+    if (!window.confirm(`Archive course ${course.name}? It can be restored within 30 days.`)) return;
     setLoading(true);
-    const { count, error: countError } = await sb.from("course_enrollments").select("id", { count:"exact", head:true }).eq("course_id", course.id);
-    if (countError) { setLoading(false); setMsg("Could not check course applications: " + countError.message); return; }
-    const result = count > 0
-      ? await sb.from("courses").update({ active:false }).eq("id", course.id)
-      : await sb.from("courses").delete().eq("id", course.id);
+    const result = await sb.from("courses").update({ active:false, archived_at:new Date().toISOString() }).eq("id", course.id);
     setLoading(false);
-    if (result.error) { setMsg("Course delete/archive failed: " + result.error.message); return; }
-    setMsg(count > 0 ? "Course archived because it has existing applications/enrollments." : "Course deleted."); await loadCourses(); await loadNotices();
+    if (result.error) { setMsg("Course archive failed: " + result.error.message); return; }
+    setMsg(`${course.name} archived. It can be restored within 30 days.`);
+    await loadCourses(); await loadNotices();
+  }
+
+  async function restoreArchivedCourse(course) {
+    if (profile?.role !== "admin") return;
+    setLoading(true);
+    const result = await sb.from("courses").update({ active:true, archived_at:null }).eq("id", course.id);
+    setLoading(false);
+    if (result.error) { setMsg("Course restore failed: " + result.error.message); return; }
+    setMsg(`${course.name} restored successfully.`);
+    await loadCourses(); await loadNotices();
   }
 
   async function saveNotice(e) {
@@ -403,9 +420,29 @@ export default function App() {
     setLoading(true); setMsg("");
     try {
       const result = await invoke({ action:"create_payment", purpose:"course", course_id:courseId, notice_id:noticeId });
-      setPaymentTarget({ id:result.payment_id, amount:result.amount, purpose:"course", course_id:courseId, course_name:courses.find(c=>c.id===courseId)?.name || "Course" });
-      setPaymentFile(null); setPaymentUtr(""); setTab("Payment");
-      setMsg("Course fee request created. Complete payment and upload proof.");
+      const courseName = result.course_name || courses.find(c=>c.id===courseId)?.name || "Course";
+      setTab("Payment");
+
+      if (result.proof_submitted) {
+        setPaymentTarget(null);
+        setPaymentFile(null);
+        setPaymentUtr("");
+        await loadMyPendingPayment();
+        setMsg(`${courseName}: your payment proof is already submitted and is Under Review.`);
+      } else {
+        setPaymentTarget({
+          id:result.payment_id,
+          amount:result.amount,
+          purpose:"course",
+          course_id:courseId,
+          course_name:courseName
+        });
+        setPaymentFile(null);
+        setPaymentUtr("");
+        setMsg(result.already_pending
+          ? `${courseName}: an unfinished payment request was found. Complete it below.`
+          : "Course fee request created. Complete payment and upload proof.");
+      }
     } catch (error) { setMsg("Course payment request failed: " + error.message); }
     finally { setLoading(false); }
   }
@@ -575,36 +612,69 @@ export default function App() {
 
   const loadMyPendingPayment = useCallback(async () => {
     if (!profile || profile.role !== "student") return;
-    const { data, error } = await sb.from("student_payments").select("id,purpose,course_id,amount,utr_number,status,submitted_at,rejection_reason,screenshot_path").eq("student_id",profile.id).in("status",["pending","rejected"]).order("submitted_at",{ascending:false}).limit(1);
+    const { data, error } = await sb.from("student_payments")
+      .select("id,purpose,course_id,amount,utr_number,status,submitted_at,rejection_reason,screenshot_path,refund_status,refund_qr_path,refund_requested_at,refund_returned_at")
+      .eq("student_id",profile.id).in("status",["pending","rejected"]).order("submitted_at",{ascending:false});
     if (error) { setMsg("Payment status load failed: " + error.message); return; }
-    const latest = data?.[0] || null;
+    const rows = data || [];
+    const latest = rows[0] || null;
     setMyPendingPayment(latest);
+    setMyRejectedPayments(rows.filter(row=>row.status==="rejected"));
     if (latest?.status === "pending" && !latest.screenshot_path) {
       setPaymentTarget({ id:latest.id, amount:latest.amount, purpose:latest.purpose, course_id:latest.course_id, course_name:latest.purpose === "registration" ? "Registration Fee" : "Course Fee" });
     } else if (!latest || latest.screenshot_path) {
-      setPaymentTarget(current => current?.purpose === "registration" && latest?.screenshot_path ? null : current);
+      setPaymentTarget(current => latest?.screenshot_path && current?.id === latest.id ? null : current);
     }
   }, [profile]);
 
   const loadAdminPayments = useCallback(async () => {
     if (profile?.role !== "admin") return;
-    const { data, error } = await sb.from("student_payments").select("id,student_id,purpose,course_id,amount,utr_number,screenshot_path,status,submitted_at").eq("status","pending").order("submitted_at",{ascending:true});
-    if (error) { setMsg("Pending payments load failed: " + error.message); return; }
-    const ids = [...new Set((data || []).map(row=>row.student_id))];
-    const { data:people, error:peopleError } = ids.length ? await sb.from("profiles").select("id,full_name,address,roll_no").in("id",ids) : {data:[],error:null};
-    if (peopleError) { setMsg("Payment student details failed: " + peopleError.message); return; }
-    const peopleMap = Object.fromEntries((people || []).map(person=>[person.id,person]));
-    const rows = (data || []).map(row=>({...row,student:peopleMap[row.student_id] || null}));
-    setAdminPayments(rows);
-    const urls = {};
-    for (const row of rows) {
-      if (!row.screenshot_path) continue;
-      const { data:urlData } = await sb.storage.from("payment-proofs").createSignedUrl(row.screenshot_path, 300);
-      if (urlData?.signedUrl) urls[row.id] = urlData.signedUrl;
-    }
-    setPaymentProofUrls(urls);
+    const fetchRows = async (status) => {
+      const { data, error } = await sb.from("student_payments")
+        .select("id,student_id,purpose,course_id,amount,utr_number,screenshot_path,status,submitted_at,rejection_reason,refund_status,refund_qr_path,refund_requested_at,refund_returned_at")
+        .eq("status", status).order("submitted_at", { ascending:true });
+      if (error) throw error;
+      return data || [];
+    };
+    try {
+      const [pendingRows, rejectedRows] = await Promise.all([
+        fetchRows("pending"), fetchRows("rejected")
+      ]);
+      const returnedRows = rejectedRows.filter(row => row.refund_status === "returned");
+      const openRejectedRows = rejectedRows.filter(row => row.refund_status !== "returned");
+      const allRows = [...pendingRows, ...rejectedRows];
+      const ids = [...new Set(allRows.map(row=>row.student_id))];
+      const { data:people, error:peopleError } = ids.length
+        ? await sb.from("profiles").select("id,full_name,address,roll_no").in("id",ids)
+        : {data:[],error:null};
+      if (peopleError) throw peopleError;
+      const peopleMap = Object.fromEntries((people || []).map(person=>[person.id,person]));
+      const courseIds = [...new Set(allRows.filter(row=>row.purpose==="course" && row.course_id).map(row=>row.course_id))];
+      const { data:courseRows, error:courseError } = courseIds.length
+        ? await sb.from("courses").select("id,name,description,fee,class_days,start_time,end_time").in("id",courseIds)
+        : {data:[],error:null};
+      if (courseError) throw courseError;
+      const courseMap = Object.fromEntries((courseRows || []).map(course=>[course.id,course]));
+      const attach = rows => rows.map(row=>({...row,student:peopleMap[row.student_id] || null,course:courseMap[row.course_id] || null}));
+      const pending = attach(pendingRows), rejected = attach(openRejectedRows), returned = attach(returnedRows);
+      setAdminPayments(pending); setRejectedPayments(rejected); setReturnedPayments(returned);
+      const urls = {};
+      for (const row of [...pending, ...rejected]) {
+        if (row.screenshot_path) {
+          const { data:urlData } = await sb.storage.from("payment-proofs").createSignedUrl(row.screenshot_path,300);
+          if (urlData?.signedUrl) urls[row.id] = urlData.signedUrl;
+        }
+      }
+      const refundUrls = {};
+      for (const row of rejected) {
+        if (row.refund_qr_path) {
+          const { data:urlData } = await sb.storage.from("refund-proofs").createSignedUrl(row.refund_qr_path,300);
+          if (urlData?.signedUrl) refundUrls[row.id] = urlData.signedUrl;
+        }
+      }
+      setPaymentProofUrls(urls); setRefundQrUrls(refundUrls);
+    } catch (error) { setMsg("Admin payment lists failed: " + error.message); }
   }, [profile]);
-
   // Register these effects after the callbacks are initialized to avoid
   // accessing their const bindings during component initialization.
   useEffect(() => {
@@ -615,14 +685,45 @@ export default function App() {
     if (profile?.role === "admin") loadAdminPayments();
   }, [profile, loadAdminPayments]);
 
-  async function reviewPayment(paymentId, decision) {
+  async function reviewPayment(paymentId, decision, reason="") {
     if (profile?.role !== "admin") return;
+    if (decision === "rejected" && !reason.trim()) { setMsg("Please enter a rejection reason."); return; }
     setLoading(true); setMsg("");
     try {
-      const result = await invoke({ action:"review_payment", payment_id:paymentId, decision });
+      const result = await invoke({ action:"review_payment", payment_id:paymentId, decision, rejection_reason:reason.trim() });
       setMsg(result.message || `Payment ${decision}.`);
+      setRejectionTarget(null); setRejectionReason("");
       await loadAdminPayments(); await loadDashboard(); await loadCourses();
     } catch (error) { setMsg("Payment review failed: " + error.message); }
+    finally { setLoading(false); }
+  }
+
+  async function submitRefundQr(payment) {
+    if (!payment?.id || !refundFile || !session?.user?.id) return;
+    setRefundBusy(true); setMsg("");
+    try {
+      if (!["image/jpeg","image/png","image/webp"].includes(refundFile.type)) throw new Error("Upload your UPI QR as JPG, PNG or WEBP.");
+      if (refundFile.size > 5 * 1024 * 1024) throw new Error("QR image must be 5 MB or smaller.");
+      const path = `${session.user.id}/${payment.id}/${Date.now()}-${refundFile.name.replace(/[^a-zA-Z0-9._-]/g,"_")}`;
+      const { error: uploadError } = await sb.storage.from("refund-proofs").upload(path,refundFile,{upsert:false,contentType:refundFile.type});
+      if (uploadError) throw uploadError;
+      try { await invoke({action:"submit_refund_qr",payment_id:payment.id,refund_qr_path:path}); }
+      catch (error) { await sb.storage.from("refund-proofs").remove([path]); throw error; }
+      setRefundFile(null); setMsg("Your UPI QR code was submitted. Refund processing is expected within 2 days.");
+      await loadMyPendingPayment();
+    } catch (error) { setMsg("Refund QR submission failed: "+error.message); }
+    finally { setRefundBusy(false); }
+  }
+
+  async function markRefundReturned(paymentId) {
+    if (profile?.role !== "admin") return;
+    if (!window.confirm("Confirm that the refund has actually been sent to the student?")) return;
+    setLoading(true); setMsg("");
+    try {
+      const result = await invoke({action:"mark_refund_returned",payment_id:paymentId});
+      setMsg(result.message || "Refund marked as returned.");
+      await loadAdminPayments();
+    } catch (error) { setMsg("Could not mark refund returned: "+error.message); }
     finally { setLoading(false); }
   }
 
@@ -698,6 +799,7 @@ export default function App() {
   }
 
   async function openBatchStudents(batch) {
+    if (!profile || !["admin","teacher"].includes(profile.role)) return;
     setBatchStudentsTarget(batch);
     setBatchStudentsBusy(true);
     setBatchStudents([]);
@@ -876,9 +978,9 @@ export default function App() {
 
   if (!sb) return <main className="panel"><h2>Supabase configuration missing</h2><p>Check .env.local.</p></main>;
   if (!session) return <>
-    <style>{`@media (max-width: 760px) { .auth-layout { grid-template-columns: 1fr !important; } .auth-layout .status-panel form { grid-template-columns: 1fr !important; } .auth-layout .status-panel form button { width: 100%; } }`}</style>
+    <style>{`@media (max-width: 980px) { .auth-layout { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; } .auth-layout .status-panel { grid-column: 1 / -1 !important; max-width: none !important; } } @media (max-width: 680px) { .auth-layout { grid-template-columns: 1fr !important; } .auth-layout .status-panel { grid-column: auto !important; } .auth-layout .status-panel form { grid-template-columns: 1fr !important; } .auth-layout .status-panel form button { width: 100%; } }`}</style>
     <header><b>🎯 LAKSHYA LMS</b><span>Learn • Practice • Achieve</span></header>
-    <main className="auth-layout" style={{display:"grid",gridTemplateColumns:"minmax(280px, 0.85fr) minmax(360px, 1.15fr)",alignItems:"start",gap:"24px",maxWidth:"1120px",margin:"28px auto",padding:"0 20px"}}>
+    <main className="auth-layout" style={{display:"grid",gridTemplateColumns:"minmax(250px, 0.9fr) minmax(300px, 1.15fr) minmax(270px, 0.95fr)",alignItems:"start",gap:"18px",maxWidth:"1440px",margin:"24px auto",padding:"0 20px"}}>
       <section className="hero">
         <h1>Academy Management</h1><p>Live classes · Attendance · Notes · Tests</p>
         <form onSubmit={login}>
@@ -924,15 +1026,15 @@ export default function App() {
           )}
         </form>
       </section>
-      <section className="panel status-panel" style={{gridColumn:"1 / -1",width:"100%",maxWidth:"760px",justifySelf:"center",boxSizing:"border-box",marginTop:"0",padding:"22px 26px"}}>
+      <section className="panel status-panel" style={{gridColumn:"auto",width:"100%",maxWidth:"none",justifySelf:"stretch",boxSizing:"border-box",marginTop:"0",padding:"22px 20px"}}>
         <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:"16px",flexWrap:"wrap",marginBottom:"12px"}}>
           <div><h2 style={{marginBottom:"6px"}}>Check Admission Status</h2><p style={{margin:0}}>Track your admission request using the same details you submitted.</p></div>
           <span style={{fontSize:"12px",fontWeight:700,letterSpacing:".04em",padding:"7px 11px",borderRadius:"999px",background:"#eef2ff",color:"#263b70"}}>APPLICATION TRACKER</span>
         </div>
-        <form onSubmit={checkApplicationStatus} style={{display:"grid",gridTemplateColumns:"1fr 1fr auto",alignItems:"end",gap:"14px"}}>
+        <form onSubmit={checkApplicationStatus} style={{display:"grid",gridTemplateColumns:"1fr",alignItems:"stretch",gap:"12px"}}>
           <label>Email / Gmail<input type="email" value={statusLookup.email} onChange={e=>setStatusLookup({...statusLookup,email:e.target.value})} required /></label>
           <label>Full name<input value={statusLookup.full_name} onChange={e=>setStatusLookup({...statusLookup,full_name:e.target.value})} required /></label>
-          <button className="primary" disabled={statusBusy} style={{height:"42px",whiteSpace:"nowrap"}}>{statusBusy ? "Checking..." : "Check Status"}</button>
+          <button className="primary" disabled={statusBusy} style={{height:"42px",whiteSpace:"nowrap",width:"100%"}}>{statusBusy ? "Checking..." : "Check Status"}</button>
         </form>
         {statusError && <p className="notice" role="alert">{statusError}</p>}
         {statusResult && <div className="admission-feedback admission-success" role="status" aria-live="polite">
@@ -953,10 +1055,25 @@ export default function App() {
   if (profile.role === "student" && profile.approval_status !== "approved") return <>
     <header><b>🎯 LAKSHYA LMS</b><span>Learn • Practice • Achieve</span></header>
     <main><section className="panel payment-panel"><div className="dashboard-top"><div><h2>Admission Payment</h2><p>Welcome, {profile.full_name}</p></div><button onClick={logout}>Logout</button></div>
-      <p>Your admission is pending. Complete the ₹50 registration payment and submit the proof. LMS access will be enabled after admin approval.</p>
-      <img className="payment-qr-image" src="/payment-qr.png" alt="Lakshya Academy PhonePe payment QR code" />
-      <h3>Registration Fee: ₹50</h3>
-      {paymentTarget?.id ? <form className="form-grid" onSubmit={submitPaymentProof}><label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label><label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required placeholder="Enter UTR number" /></label><button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button></form> : myPendingPayment?.status === "pending" ? <p className="notice">Payment proof received. Please wait up to 48 hours for admin approval.</p> : myPendingPayment?.status === "rejected" ? <p className="notice">Previous payment was rejected: {myPendingPayment.rejection_reason || "Please contact the academy admin."}</p> : <p>Payment request is being prepared. Refresh this page shortly or contact the academy.</p>}
+      {myPendingPayment?.status === "rejected" && myPendingPayment?.refund_status === "returned" ? <>
+        <p className="notice">Your ₹50 registration refund has been marked as returned by the Academy.</p>
+      </> : myPendingPayment?.status === "rejected" ? <>
+        <p className="payment-status-rejected"><b>Your registration payment was rejected.</b></p>
+        <p>Reason: {myPendingPayment.rejection_reason || "Please contact the academy admin."}</p>
+        {myPendingPayment.refund_qr_path ? <p className="notice">Your UPI QR has been submitted. Refund processing is expected within 2 days.</p> : <>
+          <p>Upload your own UPI QR code to receive the refund.</p>
+          <form className="form-grid" onSubmit={e=>{e.preventDefault();submitRefundQr(myPendingPayment);}}>
+            <label>Your UPI QR image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>setRefundFile(e.target.files?.[0] || null)} required /></label>
+            <button className="primary" disabled={refundBusy || !refundFile}>{refundBusy ? "Uploading..." : "Submit Refund QR"}</button>
+          </form>
+          <p className="small-muted">Expected refund processing time: within 2 days after QR submission.</p>
+        </>}
+      </> : <>
+        <p>Your admission is pending. Complete the ₹50 registration payment and submit the proof. LMS access will be enabled after admin approval.</p>
+        <img className="payment-qr-image" src="/payment-qr.png" alt="Lakshya Academy PhonePe payment QR code" />
+        <h3>Registration Fee: ₹50</h3>
+        {paymentTarget?.id ? <form className="form-grid" onSubmit={submitPaymentProof}><label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label><label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required placeholder="Enter UTR number" /></label><button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button></form> : myPendingPayment?.status === "pending" ? <p className="notice">Payment proof received. Please wait up to 48 hours for admin approval.</p> : <p>Payment request is being prepared. Refresh this page shortly or contact the academy.</p>}
+      </>}
       {msg && <p className="notice" role="status">{msg}</p>}
     </section></main><footer>Lakshya Competitive Academy</footer>
   </>;
@@ -968,7 +1085,7 @@ export default function App() {
     ? allStudents.filter(student => String(student.roll_no || "").toLowerCase().includes(searchValue))
     : allStudents;
   const nav = isAdmin
-    ? ["Overview","Batches","Courses","Notice","Students","User Management","Admissions","Attendance","Live Class","Notes","Tests","Fees"]
+    ? ["Overview","Batches","Courses","Notice","Students","User Management","Admissions","Rejected Candidates","Refunded","Attendance","Live Class","Notes","Tests","Fees"]
     : profile.role === "teacher"
       ? ["Overview","Batches","Students","User Management","Attendance","Live Class","Notes","Tests"]
       : ["Overview","Batches","Notice","Live Class","Notes","Tests","Apply New Course","Payment"];
@@ -1010,14 +1127,51 @@ export default function App() {
             <div className="course-schedule"><div><span>Class days</span><b>{(course.class_days || []).join(", ")}</b></div><div><span>Class time</span><b>{course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</b></div></div>
             <h4>Included subjects</h4><div className="course-subject-list">{course.subjects.map((subject,index)=><div key={subject.id}><b>{String(index+1).padStart(2,"0")}</b><span>{subject.subject_name}</span><small>{subject.class_day}</small></div>)}</div>
             {course.assigned_batches?.length > 0 && <div className="course-joined-batches"><b>Course batches:</b>{course.assigned_batches.map(batch=><span key={batch.id}>{batch.name} · {batch.subject} · {batch.class_days?.join(", ")} · {batch.start_time?.slice(0,5)}–{batch.end_time?.slice(0,5)}</span>)}</div>}
-            {existing ? <button className="course-applied-button" disabled>{existing.status === "approved" ? (studentJoinedCourseIds.includes(course.id) ? "All Batches Joined" : "Approved — Go to Overview to Join Batches") : existing.status === "pending" ? "Application Pending" : "Previously Rejected"}</button> : <button className="primary" disabled={loading} onClick={()=>applyForCourse(course.id)}>{loading ? "Please wait..." : "Apply for this Course"}</button>}
+            {existing?.status === "approved" ? <button type="button" className="primary" onClick={()=>setCourseDetailsTarget(course)}>See Batch Details</button> : existing?.status === "pending" ? <button className="course-applied-button" disabled>Application Pending</button> : existing?.status === "rejected" ? <button className="course-applied-button" disabled>Previously Rejected — Contact Admin</button> : <button className="primary" disabled={loading} onClick={()=>applyForCourse(course.id)}>{loading ? "Please wait..." : "Apply for this Course"}</button>}
           </article>;
         })}</div> : <p className="empty-attendance">No courses are currently open for admission.</p>}
       </>}
 
+      {courseDetailsTarget && <div className="student-modal-backdrop"><div className="student-edit-modal batch-students-modal">
+        <h3>{courseDetailsTarget.name} — Batch Details</h3><p>{courseDetailsTarget.description}</p>
+        {(courseDetailsTarget.assigned_batches || []).length ? (courseDetailsTarget.assigned_batches || []).map(batch=><article className="course-card" key={batch.id}>
+          <h4>{batch.name}</h4><p>{batch.subject}</p><p><b>Days:</b> {(batch.class_days || []).join(", ")}</p><p><b>Time:</b> {batch.start_time?.slice(0,5)} – {batch.end_time?.slice(0,5)}</p>
+        </article>) : <p>No batch timetable has been assigned yet. Please contact the academy.</p>}
+        <button type="button" onClick={()=>setCourseDetailsTarget(null)}>Close</button>
+      </div></div>}
       {tab==="Payment" && profile.role === "student" && <section className="payment-panel">
         <h3>Course Payment</h3>
-        {paymentTarget?.id ? <><p><b>{paymentTarget.course_name}</b> · Amount: ₹{Number(paymentTarget.amount).toFixed(2)}</p><img className="payment-qr-image" src="/payment-qr.png" alt="PhonePe payment QR code"/><form className="form-grid" onSubmit={submitPaymentProof}><label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label><label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required /></label><button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button></form></> : <p>No active payment request. Select a course from Apply New Course to begin.</p>}
+        {myRejectedPayments.length > 0 && <div className="rejected-refund-list">
+          <h4>Rejected Payments — Refund Status</h4>
+          {myRejectedPayments.map(payment=><article className="payment-review-card" key={payment.id}>
+            <p className="payment-status-rejected"><b>{payment.purpose === "registration" ? "Registration Fee" : "Course Fee"} — Rejected</b></p>
+            {payment.purpose === "course" && <p><b>Course:</b> {courses.find(c=>c.id===payment.course_id)?.name || "Course details unavailable"}</p>}
+            <p><b>Refund amount:</b> ₹{Number(payment.amount||0).toFixed(2)}</p>
+            <p><b>Admin reason:</b> {payment.rejection_reason || "No reason was saved for this older rejection. Please contact the academy."}</p>
+            {payment.refund_status === "returned" ? <p className="payment-status-pending"><b>Refund returned by the Academy.</b></p> : payment.refund_qr_path ? <p className="notice">UPI QR submitted. Refund is awaiting Admin processing.</p> : <>
+              <p>Upload your UPI QR for this rejected payment only.</p>
+              <form className="form-grid" onSubmit={e=>{e.preventDefault();submitRefundQr(payment);}}>
+                <label>Your UPI QR image<input type="file" accept="image/jpeg,image/png,image/webp" onChange={e=>setRefundFile(e.target.files?.[0] || null)} required /></label>
+                <button className="primary" disabled={refundBusy || !refundFile}>{refundBusy ? "Uploading..." : "Submit Refund QR"}</button>
+              </form>
+              <p className="small-muted">Expected refund processing time: within 2 days after QR submission.</p>
+            </>}
+          </article>)}
+        </div>}
+        {paymentTarget?.id ? <>
+          <p><b>{paymentTarget.course_name}</b> · Amount: ₹{Number(paymentTarget.amount).toFixed(2)}</p>
+          <img className="payment-qr-image" src="/payment-qr.png" alt="Academy payment QR code"/>
+          <form className="form-grid" onSubmit={submitPaymentProof}>
+            <label>Payment screenshot<input type="file" accept="image/*" onChange={e=>setPaymentFile(e.target.files?.[0] || null)} required /></label>
+            <label>UTR / Transaction ID<input value={paymentUtr} onChange={e=>setPaymentUtr(e.target.value)} required /></label>
+            <button className="primary" disabled={paymentBusy || !paymentFile}>{paymentBusy ? "Uploading..." : "Submit Payment Proof"}</button>
+          </form>
+        </> : myPendingPayment?.status === "pending" && myPendingPayment?.screenshot_path ? <>
+          <p><b>{myPendingPayment.purpose === "registration" ? "Registration Fee" : "Course Fee"}</b></p>
+          <p>Amount: ₹{Number(myPendingPayment.amount || 0).toFixed(2)}</p>
+          <p className="payment-status-pending"><b>Payment Under Review</b></p>
+          <p className="small-muted">Your screenshot and UTR have been submitted. Please wait for Admin review. Do not submit another payment for the same request.</p>
+        </> : <p className="small-muted">No active payment request. You can apply for a course from the Apply New Course section.</p>}
         {myPendingPayment && <p className="small-muted">Latest payment status: {myPendingPayment.status}</p>}
       </section>}
 
@@ -1034,8 +1188,9 @@ export default function App() {
           <div className="full-width-field course-batch-assignment"><h4>Assign batches to this course (Admin only)</h4><p className="small-muted">Students will join every selected batch with one click after course approval.</p><div className="course-batch-checkbox-grid">{(profile.role === "admin" ? batches : []).map(batch=><label key={batch.id}><input type="checkbox" checked={selectedCourseBatchIds.includes(batch.id)} onChange={e=>setSelectedCourseBatchIds(old=>e.target.checked?[...old,batch.id]:old.filter(id=>id!==batch.id))}/><span>{batch.name} · {batch.subject} · {(batch.class_days||[]).join(", ")} · {batch.start_time?.slice(0,5)}–{batch.end_time?.slice(0,5)}</span></label>)}</div>{!batches.length && <p className="small-muted">Create a batch first, then assign it here.</p>}</div>
           <div className="inline-actions"><button className="primary" disabled={loading}>{courseForm.id ? "Update Course" : "Create Course"}</button>{courseForm.id && <button type="button" onClick={()=>setCourseForm({id:null,name:"",description:"",class_days:"Mon, Tue, Wed, Sat",start_time:"18:00",end_time:"20:00",subjects:"Mathematics|Mon\nReasoning|Tue\nEnglish|Wed\nGK & GS|Sat"})}>Cancel Edit</button>}</div>
         </form>
-        <h3>Existing Courses</h3>
-        <div className="course-grid">{courses.map(course=><article className="course-card" key={course.id}><div className="course-card-top"><span className="course-kicker">COURSE</span><span className={`course-status ${course.active?"course-status-open":"course-status-rejected"}`}>{course.active?"Active":"Inactive"}</span></div><h3>{course.name}</h3><p><b>Course fee:</b> ₹{Number(course.fee || 0).toFixed(2)}</p><p className="course-enrolled-count"><b>{course.enrolled_count || 0}</b><span>Students joined</span></p><p>{course.description}</p><p><b>Days:</b> {(course.class_days||[]).join(", ")}</p><p><b>Time:</b> {course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</p><div className="course-subject-pills">{(course.subjects||[]).map(subject=><span key={subject.id}>{subject.subject_name} · {subject.class_day}</span>)}</div><div className="inline-actions"><button type="button" onClick={()=>{setCourseForm({id:course.id,name:course.name,description:course.description||"",class_days:(course.class_days||[]).join(", "),start_time:course.start_time?.slice(0,5)||"18:00",end_time:course.end_time?.slice(0,5)||"20:00",fee:String(course.fee ?? 0),subjects:(course.subjects||[]).map(x=>`${x.subject_name}|${x.class_day}`).join("\n")});setSelectedCourseBatchIds((course.assigned_batches||[]).map(batch=>batch.id));window.scrollTo({top:0,behavior:"smooth"});}}>Edit</button><button type="button" className="danger" onClick={()=>deleteCourse(course)}>Delete</button></div></article>)}</div>
+        <div className="batch-section-heading"><h3>Active Courses</h3><button type="button" onClick={()=>setShowArchivedCourses(v=>!v)}>Archived Courses {showArchivedCourses ? "▲" : "▼"}</button></div>
+        <div className="course-grid">{courses.filter(course=>course.active !== false && !course.archived_at).map(course=><article className="course-card" key={course.id}><div className="course-card-top"><span className="course-kicker">COURSE</span><span className="course-status course-status-open">Active</span></div><h3>{course.name}</h3><p><b>Course fee:</b> ₹{Number(course.fee || 0).toFixed(2)}</p><p className="course-enrolled-count"><b>{course.enrolled_count || 0}</b><span>Students joined</span></p><p>{course.description}</p><p><b>Days:</b> {(course.class_days||[]).join(", ")}</p><p><b>Time:</b> {course.start_time?.slice(0,5)} – {course.end_time?.slice(0,5)}</p><div className="course-subject-pills">{(course.subjects||[]).map(subject=><span key={subject.id}>{subject.subject_name} · {subject.class_day}</span>)}</div><div className="inline-actions"><button type="button" onClick={()=>{setCourseForm({id:course.id,name:course.name,description:course.description||"",class_days:(course.class_days||[]).join(", "),start_time:course.start_time?.slice(0,5)||"18:00",end_time:course.end_time?.slice(0,5)||"20:00",fee:String(course.fee ?? 0),subjects:(course.subjects||[]).map(x=>`${x.subject_name}|${x.class_day}`).join("\n")});setSelectedCourseBatchIds((course.assigned_batches||[]).map(batch=>batch.id));window.scrollTo({top:0,behavior:"smooth"});}}>Edit</button><button type="button" className="danger" onClick={()=>deleteCourse(course)} disabled={loading}>Archive Course</button></div></article>)}</div>
+        {showArchivedCourses && <section className="archived-batch-panel"><h3>Archived in the last 30 days</h3><p className="small-muted">Archived courses can be restored within 30 days.</p>{courses.filter(course=>course.archived_at && new Date(course.archived_at).getTime() >= Date.now()-30*24*60*60*1000).length ? <div className="course-grid">{courses.filter(course=>course.archived_at && new Date(course.archived_at).getTime() >= Date.now()-30*24*60*60*1000).map(course=><article className="course-card" key={course.id}><h3>{course.name}</h3><p>Archived: {new Date(course.archived_at).toLocaleString()}</p><p><b>Restore deadline:</b> {new Date(new Date(course.archived_at).getTime()+30*24*60*60*1000).toLocaleDateString()}</p><button type="button" className="primary" disabled={loading} onClick={()=>restoreArchivedCourse(course)}>Restore Course</button></article>)}</div> : <p>No courses archived in the last 30 days.</p>}</section>}
       </>}
 
       {tab==="Notice" && <>
@@ -1054,7 +1209,7 @@ export default function App() {
         <div className="notice-list">{notices.length ? notices.map(notice=>{
           const existing = myCourses.find(item=>item.course_id===notice.course_id);
           return <article className="notice-card" key={notice.id}><div className="course-card-top"><span className="course-kicker">{String(notice.notice_type||"general").toUpperCase()}</span><span className={`course-status ${notice.published?"course-status-open":"course-status-rejected"}`}>{notice.published?"Published":"Draft"}</span></div><h3>{notice.title}</h3><p>{notice.body}</p>{notice.course && <div className="notice-course-link"><b>Course:</b> {notice.course.name} · {(notice.course.class_days||[]).join(", ")} · {notice.course.start_time?.slice(0,5)}–{notice.course.end_time?.slice(0,5)}</div>}
-            {notice.apply_enabled && notice.course_id && profile.role==="student" && (existing ? <button className="course-applied-button" disabled>{existing.status==="approved"?"Already Enrolled":existing.status==="pending"?"Application Pending":"Previously Rejected"}</button> : <button className="primary" disabled={loading} onClick={()=>applyFromNotice(notice)}>Apply Now</button>)}
+            {notice.apply_enabled && notice.course_id && profile.role==="student" && (existing?.status==="approved" ? <button type="button" className="primary" onClick={()=>setCourseDetailsTarget(existing.course || courses.find(c=>c.id===notice.course_id) || null)}>See Batch Details</button> : existing?.status==="pending" ? <button className="course-applied-button" disabled>Application Pending</button> : existing?.status==="rejected" ? <button className="course-applied-button" disabled>Previously Rejected</button> : <button className="primary" disabled={loading} onClick={()=>applyFromNotice(notice)}>Apply Now</button>)}
             {isAdmin && <div className="inline-actions"><button type="button" onClick={()=>setNoticeForm({id:notice.id,title:notice.title,body:notice.body,notice_type:notice.notice_type,course_id:notice.course_id||"",apply_enabled:notice.apply_enabled,published:notice.published})}>Edit</button><button type="button" className="danger" onClick={()=>deleteNotice(notice)}>Delete</button></div>}
           </article>;
         }) : <p className="empty-attendance">No notices available.</p>}</div>
@@ -1076,7 +1231,7 @@ export default function App() {
           <h3>{b.name}</h3><p>{b.subject}</p><p>{(b.class_days||[]).join(", ")}</p><p>{b.start_time?.slice(0,5)} – {b.end_time?.slice(0,5)}</p>
           <p><b>Public admission:</b> {b.public_admission_enabled ? "Open" : "Closed"}</p>
           <div className="inline-actions batch-admin-actions">
-            <button type="button" onClick={()=>openBatchStudents(b)}>See Students</button>
+            {isStaff && <button type="button" onClick={()=>openBatchStudents(b)}>See Students</button>}
             {isAdmin && <><button type="button" onClick={()=>startBatchEdit(b)}>Edit</button>
             <button type="button" className="danger" onClick={()=>deleteBatch(b)} disabled={loading}>Archive</button>
             <button type="button" className={b.public_admission_enabled ? "danger" : "primary"} disabled={loading} onClick={()=>togglePublicAdmission(b)}>
@@ -1086,7 +1241,7 @@ export default function App() {
         </article>)}</div>}
         {!showArchivedBatches && !batches.some(b=>b.active !== false) && <p>No active batches available.</p>}
         {showArchivedBatches && <section className="archived-batch-panel"><h3>Archived in the last 30 days</h3><p className="small-muted">A batch disappears from this list automatically after 30 days. Restore is available until then.</p>
-          {archivedBatches.length ? <div className="cards">{archivedBatches.map(b=><article key={b.id}><h3>{b.name}</h3><p>{b.subject}</p><p>Archived: {new Date(b.archived_at).toLocaleString()}</p><p><b>Restore deadline:</b> {new Date(new Date(b.archived_at).getTime()+30*24*60*60*1000).toLocaleDateString()}</p><div className="inline-actions"><button type="button" className="primary" disabled={loading} onClick={()=>restoreArchivedBatch(b)}>Restore Batch</button><button type="button" onClick={()=>openBatchStudents(b)}>See Students</button></div></article>)}</div> : <p>No batches archived in the last 30 days.</p>}
+          {archivedBatches.length ? <div className="cards">{archivedBatches.map(b=><article key={b.id}><h3>{b.name}</h3><p>{b.subject}</p><p>Archived: {new Date(b.archived_at).toLocaleString()}</p><p><b>Restore deadline:</b> {new Date(new Date(b.archived_at).getTime()+30*24*60*60*1000).toLocaleDateString()}</p><div className="inline-actions"><button type="button" className="primary" disabled={loading} onClick={()=>restoreArchivedBatch(b)}>Restore Batch</button>{isStaff && <button type="button" onClick={()=>openBatchStudents(b)}>See Students</button>}</div></article>)}</div> : <p>No batches archived in the last 30 days.</p>}
         </section>}
         {batchStudentsTarget && <div className="student-modal-backdrop"><div className="student-edit-modal batch-students-modal"><h3>Students in {batchStudentsTarget.name}</h3><p className="small-muted">{batchStudents.length} enrolled student(s)</p>
           {batchStudentsBusy ? <p>Loading students...</p> : batchStudents.length ? <div className="batch-student-list">{batchStudents.map(student=><div className="batch-student-row" key={student.id}><img src={student.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(student.full_name || "Student")}&background=e8edf5&color=17233d&size=80`} alt=""/><div><b>{student.full_name}</b><span>Roll No.: {student.roll_no || "Not assigned"}</span><span>{student.address || "Address not added"}</span></div><span className="student-approval">{student.approval_status || "approved"}</span></div>)}</div> : <p>No students are currently enrolled in this batch.</p>}
@@ -1109,7 +1264,7 @@ export default function App() {
           <div className="batch-check-grid">{batches.map(b=><label className="batch-check" key={b.id}><input type="checkbox" checked={userForm.batch_ids.includes(b.id)} onChange={()=>toggleBatch(b.id)} />{b.name} — {b.subject}</label>)}</div>
           <button className="primary" disabled={loading || !batches.length}>Create Account</button>
         </form>
-        <p className="small-muted">The account is created as approved. Share login credentials securely with the user.</p>
+        <p className="small-muted">Student account: the system creates a ₹50 registration payment request. The student must log in, pay using the academy QR, and upload the screenshot with UTR. LMS access starts only after Admin approves the payment. Teacher accounts are created as approved and do not pay the registration fee.</p>
       </>}
 
       {tab==="Admissions" && isAdmin && <>
@@ -1139,11 +1294,36 @@ export default function App() {
                 margin: "12px 0"
               }}
             /></a> : <p className="small-muted">Screenshot is unavailable or could not be opened.</p>}
-          <div className="inline-actions"><button className="primary" disabled={loading || !paymentProofUrls[payment.id]} onClick={()=>reviewPayment(payment.id,"approved")}>Approve Payment</button><button className="danger" disabled={loading} onClick={()=>reviewPayment(payment.id,"rejected")}>Reject Payment</button></div>
+          <div className="inline-actions"><button className="primary" disabled={loading || !paymentProofUrls[payment.id]} onClick={()=>reviewPayment(payment.id,"approved")}>Approve Payment</button><button className="danger" disabled={loading} onClick={()=>{setRejectionTarget(payment);setRejectionReason("");}}>Reject Payment</button></div>
         </article>) : <p className="empty-attendance">No pending payments.</p>}
         <h3>Legacy Course Applications</h3>
         {courseApplications.length ? courseApplications.map(application=><article key={application.id}><b>{application.student?.full_name || "Student"}</b><p>Course: {application.course?.name || "Course"}</p><p className="small-muted">These applications were created before course-payment integration. Review payment requests above for new applications.</p></article>) : <p className="empty-attendance">No legacy course applications.</p>}
       </>} 
+
+      {rejectionTarget && isAdmin && <div className="student-modal-backdrop"><div className="student-edit-modal"><h3>Rejection Reason</h3><p>Enter the reason for rejecting {rejectionTarget.student?.full_name || "this payment"}'s {rejectionTarget.purpose === "registration" ? "registration payment" : "course payment"}.</p><form onSubmit={e=>{e.preventDefault();reviewPayment(rejectionTarget.id,"rejected",rejectionReason);}}><label>Reason<textarea rows="4" value={rejectionReason} onChange={e=>setRejectionReason(e.target.value)} required minLength={3} placeholder="Write a clear reason for rejection..." /></label><div className="inline-actions"><button className="danger" disabled={loading || rejectionReason.trim().length<3}>Confirm Reject</button><button type="button" onClick={()=>{setRejectionTarget(null);setRejectionReason("");}}>Cancel</button></div></form></div></div>}
+
+      {tab==="Rejected Candidates" && isAdmin && <>
+        <h3>Rejected Candidates & Refund Requests</h3>
+        {rejectedPayments.length ? rejectedPayments.map(payment=><article className="payment-review-card" key={payment.id}>
+          <b>{payment.student?.full_name || "Student"}</b>
+          <p>Roll No.: {payment.student?.roll_no || "—"} · {payment.student?.address || "—"}</p>
+          <p><b>Payment:</b> {payment.purpose === "registration" ? "Registration Fee" : "Course Fee"}</p>
+          {payment.purpose === "course" && <p><b>Rejected course:</b> {payment.course?.name || "Course details unavailable"} · <b>Refund fee:</b> ₹{Number(payment.amount).toFixed(2)} · {(payment.course?.class_days || []).join(", ")} · {payment.course?.start_time?.slice(0,5) || ""}–{payment.course?.end_time?.slice(0,5) || ""}</p>}
+          {payment.purpose === "registration" && <p><b>Refund fee:</b> ₹{Number(payment.amount).toFixed(2)}</p>}
+          <p><b>UTR:</b> {payment.utr_number || "—"}</p><p className="payment-status-rejected"><b>Rejection Reason:</b> {payment.rejection_reason || "No reason was saved for this older rejection."}</p>
+          {refundQrUrls[payment.id] ? <a href={refundQrUrls[payment.id]} target="_blank" rel="noreferrer"><img className="payment-proof-preview" src={refundQrUrls[payment.id]} alt="Student refund UPI QR" /></a> : <p className="small-muted">{payment.refund_qr_path ? "Refund QR could not be loaded." : "Waiting for student to upload refund QR."}</p>}
+          {payment.refund_qr_path && <button className="primary" disabled={loading} onClick={()=>markRefundReturned(payment.id)}>Payment Returned</button>}
+        </article>) : <p>No rejected payments.</p>}
+      </>}
+      {tab==="Refunded" && isAdmin && <>
+        <h3>Refunded Payment History</h3>
+        {returnedPayments.length ? returnedPayments.map(payment=><article className="payment-review-card" key={payment.id}>
+          <b>{payment.student?.full_name || "Student"}</b>
+          <p>{payment.purpose === "registration" ? "Registration Fee" : "Course Fee"} · ₹{Number(payment.amount).toFixed(2)}</p>
+          {payment.purpose === "course" && <p><b>Course:</b> {payment.course?.name || "Course details unavailable"} · {(payment.course?.class_days || []).join(", ")} · {payment.course?.start_time?.slice(0,5) || ""}–{payment.course?.end_time?.slice(0,5) || ""}</p>}
+          <p>Refund returned: {payment.refund_returned_at ? new Date(payment.refund_returned_at).toLocaleString() : "—"}</p>
+        </article>) : <p>No returned payments yet.</p>}
+      </>}
 
       {tab==="Students" && (isAdmin || profile.role==="teacher") && <>
         <div className="student-heading-row">
