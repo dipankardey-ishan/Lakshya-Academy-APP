@@ -30,6 +30,7 @@ export default function App() {
   const [allStudents, setAllStudents] = useState([]);
   const [teacherCards, setTeacherCards] = useState([]);
   const [teachersBusy, setTeachersBusy] = useState(false);
+  const [expandedTeacherId, setExpandedTeacherId] = useState(null);
   const [students, setStudents] = useState([]);
   const [pending, setPending] = useState([]);
   const [selectedBatch, setSelectedBatch] = useState("");
@@ -51,8 +52,6 @@ export default function App() {
   const [batchStudents, setBatchStudents] = useState([]);
   const [batchStudentsTarget, setBatchStudentsTarget] = useState(null);
   const [batchStudentsBusy, setBatchStudentsBusy] = useState(false);
-  const [expandedTeacherBatches, setExpandedTeacherBatches] = useState({});
-  const [userPhotoFile, setUserPhotoFile] = useState(null);
 
   const [reg, setReg] = useState({ full_name:"", address:"", email:"", password:"", batch_id:"" });
   const [userForm, setUserForm] = useState({ role:"student", full_name:"", address:"", email:"", password:"", batch_ids:[] });
@@ -923,26 +922,12 @@ export default function App() {
   }
   async function createUser(e) {
     e.preventDefault(); setLoading(true); setMsg("");
-    let createdUserId = null;
     try {
-      if (!userPhotoFile) throw new Error("Please select a profile photo.");
-      if (!userPhotoFile.type.startsWith("image/")) throw new Error("Please select an image file.");
-      if (userPhotoFile.size > 5 * 1024 * 1024) throw new Error("Profile photo must be 5 MB or smaller.");
       const result = await invoke({ action:"create_user", ...userForm });
-      createdUserId = result.user_id;
-      if (!createdUserId) throw new Error("Account created but user ID was not returned. Contact support before retrying.");
-      const compressed = await compressStudentPhoto(userPhotoFile);
-      const path = `${createdUserId}/${Date.now()}.webp`;
-      const { error: uploadError } = await sb.storage.from("student-photos").upload(path, compressed, { contentType:"image/webp", upsert:false });
-      if (uploadError) throw new Error(`Account created, but photo upload failed: ${uploadError.message}. Use the photo edit control to add it later.`);
-      const { data: publicData } = sb.storage.from("student-photos").getPublicUrl(path);
-      const { error: photoError } = await invoke({ action:"update_profile_photo", user_id:createdUserId, photo_url:publicData.publicUrl });
-      if (photoError) throw photoError;
-      setMsg(result.message || "Account and profile photo created successfully.");
+      setMsg(result.message || "Account created successfully.");
       setUserForm({ role:"student", full_name:"", address:"", email:"", password:"", batch_ids:[] });
-      setUserPhotoFile(null);
       await loadDashboard();
-    } catch (err) { setMsg(err.message || "Account creation failed."); }
+    } catch (err) { setMsg(err.message); }
     finally { setLoading(false); }
   }
   async function reviewAdmission(student_id, decision) {
@@ -1004,26 +989,6 @@ export default function App() {
     } catch (err) { setMsg("Photo update failed: " + err.message); }
     finally { setPhotoBusy(false); }
   }
-
-  async function changeTeacherPhoto(teacher, file) {
-    if (!file || profile?.role !== "admin") return;
-    setPhotoBusy(true); setMsg("");
-    try {
-      const compressed = await compressStudentPhoto(file);
-      const path = `${teacher.id}/${Date.now()}.webp`;
-      const { error: uploadError } = await sb.storage.from("student-photos").upload(path, compressed, { contentType:"image/webp", upsert:false });
-      if (uploadError) throw uploadError;
-      const { data: publicData } = sb.storage.from("student-photos").getPublicUrl(path);
-      const { error: updateError } = await invoke({ action:"update_profile_photo", user_id:teacher.id, photo_url:publicData.publicUrl });
-      if (updateError) throw updateError;
-      const oldPath = teacher.photo_url?.includes("/student-photos/") ? teacher.photo_url.split("/student-photos/")[1].split("?")[0] : null;
-      if (oldPath) await sb.storage.from("student-photos").remove([decodeURIComponent(oldPath)]);
-      setTeacherCards(old => old.map(item => item.id === teacher.id ? { ...item, photo_url:publicData.publicUrl } : item));
-      setMsg("Teacher photo updated successfully.");
-    } catch (err) { setMsg("Teacher photo update failed: " + err.message); }
-    finally { setPhotoBusy(false); }
-  }
-
 
   function openStudentEdit(student) {
     setEditingStudent(student);
@@ -1345,10 +1310,7 @@ export default function App() {
         {showArchivedBatches && <section className="archived-batch-panel"><h3>Archived in the last 30 days</h3><p className="small-muted">A batch disappears from this list automatically after 30 days. Restore is available until then.</p>
           {archivedBatches.length ? <div className="cards">{archivedBatches.map(b=><article key={b.id}><h3>{b.name}</h3><p>{b.subject}</p><p>Archived: {new Date(b.archived_at).toLocaleString()}</p><p><b>Restore deadline:</b> {new Date(new Date(b.archived_at).getTime()+30*24*60*60*1000).toLocaleDateString()}</p><div className="inline-actions"><button type="button" className="primary" disabled={loading} onClick={()=>restoreArchivedBatch(b)}>Restore Batch</button>{isStaff && <button type="button" onClick={()=>openBatchStudents(b)}>See Students</button>}</div></article>)}</div> : <p>No batches archived in the last 30 days.</p>}
         </section>}
-        {batchStudentsTarget && <div className="student-modal-backdrop"><div className="student-edit-modal batch-students-modal"><h3>Students in {batchStudentsTarget.name}</h3><p className="small-muted">{batchStudents.length} enrolled student(s)</p>
-          {batchStudentsBusy ? <p>Loading students...</p> : batchStudents.length ? <div className="batch-student-list">{batchStudents.map(student=><div className="batch-student-row" key={student.id}><img src={student.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(student.full_name || "Student")}&background=e8edf5&color=17233d&size=80`} alt=""/><div><b>{student.full_name}</b><span>Roll No.: {student.roll_no || "Not assigned"}</span><span>{student.address || "Address not added"}</span></div><span className="student-approval">{student.approval_status || "approved"}</span></div>)}</div> : <p>No students are currently enrolled in this batch.</p>}
-          <div className="inline-actions"><button type="button" onClick={()=>{setBatchStudentsTarget(null);setBatchStudents([]);}}>Close</button></div>
-        </div></div>}
+
       </>}
 
       {tab==="User Management" && (isAdmin || profile.role==="teacher") && <>
@@ -1362,8 +1324,6 @@ export default function App() {
           <label>Address<input value={userForm.address} onChange={e=>setUserForm({...userForm,address:e.target.value})} required /></label>
           <label>Email<input type="email" value={userForm.email} onChange={e=>setUserForm({...userForm,email:e.target.value})} required /></label>
           <label>Temporary password (minimum 8 characters)<input type="password" minLength="8" value={userForm.password} onChange={e=>setUserForm({...userForm,password:e.target.value})} required /></label>
-          <label>Profile photo (required)<input type="file" accept="image/*" onChange={e=>setUserPhotoFile(e.target.files?.[0] || null)} required /></label>
-          {userPhotoFile && <p className="small-muted">Selected photo: {userPhotoFile.name}</p>}
           <label>Assign batch(es)</label>
           <div className="batch-check-grid">{batches.map(b=><label className="batch-check" key={b.id}><input type="checkbox" checked={userForm.batch_ids.includes(b.id)} onChange={()=>toggleBatch(b.id)} />{b.name} — {b.subject}</label>)}</div>
           <button className="primary" disabled={loading || !batches.length}>Create Account</button>
@@ -1484,37 +1444,44 @@ export default function App() {
       </>}
 
       {tab==="Teachers" && isAdmin && <>
-        <div className="student-heading-row">
-          <div><h3>Teachers Directory</h3><p className="small-muted">Open each teacher's assigned batches to view class timing and enrolled students.</p></div>
-          <span className="student-roll-number">{teacherCards.length} Teacher(s)</span>
+        <div className="teacher-directory-heading">
+          <div><h3>Teachers Directory</h3><p className="small-muted">Manage teaching assignments and view students by batch.</p></div>
+          <span className="teacher-count-pill">{teacherCards.length} {teacherCards.length === 1 ? "Teacher" : "Teachers"}</span>
         </div>
-        {teachersBusy ? <p>Loading teachers...</p> : teacherCards.length ? <div className="student-cards-grid">
-          {teacherCards.map(teacher => <article className="student-profile-card teacher-profile-card" key={teacher.id}>
-            <div className="student-photo-wrap"><img className="student-profile-photo" src={teacher.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(teacher.full_name || "Teacher")}&background=e8edf5&color=17233d&size=160`} alt={`${teacher.full_name} profile`} />
-              <label className="photo-edit-pen" title="Change teacher photo">✎<input type="file" accept="image/*" disabled={photoBusy} onChange={e=>{const file=e.target.files?.[0]; if(file) changeTeacherPhoto(teacher,file); e.target.value="";}} /></label>
-            </div>
-            <div className="student-profile-info">
-              <h3>{teacher.full_name}</h3>
-              <p>{teacher.address || "Address not added"}</p>
-              <span className="student-roll-number">Teacher Roll No.: {teacher.roll_no || "Not assigned"}</span>
-              {teacher.mobile && <span>Mobile: {teacher.mobile}</span>}
-              <span className="student-approval">Status: {teacher.approval_status || "approved"}</span>
-              <button type="button" className="primary" onClick={()=>setExpandedTeacherBatches(old=>({...old,[teacher.id]:!old[teacher.id]}))}>
-                {expandedTeacherBatches[teacher.id] ? "Hide Batches" : `See Batches (${teacher.batches.length})`}
-              </button>
-              {expandedTeacherBatches[teacher.id] && <div className="teacher-assigned-batches">
-                {teacher.batches.length ? teacher.batches.map(batch => <div className="teacher-batch-detail" key={batch.id}>
-                  <strong>{batch.name}</strong>
-                  <span>{batch.subject || "Subject not added"}</span>
-                  <span>{(batch.class_days || []).join(", ") || "Days not set"} · {batch.start_time?.slice(0,5) || "--:--"}–{batch.end_time?.slice(0,5) || "--:--"}</span>
-                  <span><b>{batch.student_count}</b> student(s)</span>
-                  <button type="button" onClick={() => openBatchStudents(batch)}>See Students</button>
-                </div>) : <em>No batches assigned.</em>}
+        {teachersBusy ? <p className="small-muted">Loading teachers...</p> : teacherCards.length ? <div className="teacher-directory-grid">
+          {teacherCards.map(teacher => {
+            const expanded = expandedTeacherId === teacher.id;
+            return <article className="teacher-directory-card" key={teacher.id}>
+              <div className="teacher-card-main">
+                <div className="teacher-card-avatar">
+                  <img src={teacher.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(teacher.full_name || "Teacher")}&background=e9eef7&color=17233d&size=160`} alt={`${teacher.full_name} profile`} />
+                </div>
+                <div className="teacher-card-identity">
+                  <div className="teacher-card-name-row"><h3>{teacher.full_name}</h3><span className="teacher-status-chip">{teacher.approval_status || "approved"}</span></div>
+                  <p>{teacher.address || "Address not added"}</p>
+                  {teacher.mobile && <span className="teacher-card-mobile">{teacher.mobile}</span>}
+                  <span className="teacher-card-roll">Teacher Roll No. {teacher.roll_no || "Not assigned"}</span>
+                </div>
+              </div>
+              <div className="teacher-card-footer">
+                <div><strong>{teacher.batches.length}</strong><span>Assigned batches</span></div>
+                <button type="button" className="teacher-batches-toggle" aria-expanded={expanded} onClick={() => setExpandedTeacherId(expanded ? null : teacher.id)}>{expanded ? "Hide Batches" : "See Batches"}<span aria-hidden="true">{expanded ? "−" : "+"}</span></button>
+              </div>
+              {expanded && <div className="teacher-batch-list">
+                {teacher.batches.length ? teacher.batches.map(batch => <section className="teacher-batch-card" key={batch.id}>
+                  <div className="teacher-batch-copy"><h4>{batch.name}</h4><p>{batch.subject || "Subject not added"}</p><span>{(batch.class_days || []).join(", ") || "Days not set"} · {batch.start_time?.slice(0,5) || "--:--"}–{batch.end_time?.slice(0,5) || "--:--"}</span></div>
+                  <div className="teacher-batch-action"><span><strong>{batch.student_count}</strong> students</span><button type="button" onClick={() => openBatchStudents(batch)}>See Students</button></div>
+                </section>) : <p className="teacher-no-batches">No batches assigned to this teacher yet.</p>}
               </div>}
-            </div>
-          </article>)}
+            </article>;
+          })}
         </div> : <p className="student-empty-result">No teachers found.</p>}
       </>}
+
+      {batchStudentsTarget && <div className="student-modal-backdrop" onClick={(event)=>{if(event.target===event.currentTarget){setBatchStudentsTarget(null);setBatchStudents([]);}}}><div className="student-edit-modal batch-students-modal" role="dialog" aria-modal="true" aria-labelledby="batch-students-title"><h3 id="batch-students-title">Students in {batchStudentsTarget.name}</h3><p className="small-muted">{batchStudentsBusy ? "Loading student list…" : `${batchStudents.length} enrolled student(s)`}</p>
+        {batchStudentsBusy ? <p>Loading students...</p> : batchStudents.length ? <div className="batch-student-list">{batchStudents.map(student=><div className="batch-student-row" key={student.id}><img src={student.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(student.full_name || "Student")}&background=e8edf5&color=17233d&size=80`} alt=""/><div><b>{student.full_name}</b><span>Roll No.: {student.roll_no || "Not assigned"}</span><span>{student.address || "Address not added"}</span></div><span className="student-approval">{student.approval_status || "approved"}</span></div>)}</div> : <p>No students are currently enrolled in this batch.</p>}
+        <div className="inline-actions"><button type="button" onClick={()=>{setBatchStudentsTarget(null);setBatchStudents([]);}}>Close</button></div>
+      </div></div>}
       {tab==="Students" && (isAdmin || profile.role==="teacher") && <>
         <div className="student-heading-row">
           <div><h3>{isAdmin?"Registered Students":"Students in My Assigned Batches"}</h3><p className="small-muted">Search by roll number to find and highlight a student.</p></div>
@@ -1614,6 +1581,35 @@ export default function App() {
       {["Notes","Tests","Fees"].includes(tab) && <p>{tab} module is planned for the next development phase.</p>}
       {msg && <p className="notice" role="status">{msg}</p>}
     </section></main>
+    <style>{`
+      .teacher-directory-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin:26px 0 18px}
+      .teacher-directory-heading h3{margin:0 0 6px;font-size:21px;color:#17233d}
+      .teacher-count-pill{border:1px solid #dce3ef;background:#f5f7fb;border-radius:999px;padding:8px 14px;font-size:13px;font-weight:700;color:#334155;white-space:nowrap}
+      .teacher-directory-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:18px}
+      .teacher-directory-card{min-width:0;background:#fff;border:1px solid #e3e8f0;border-radius:18px;padding:20px;box-shadow:0 5px 20px rgba(25,42,70,.055);transition:box-shadow .2s,border-color .2s}
+      .teacher-directory-card:hover{border-color:#cbd5e1;box-shadow:0 10px 28px rgba(25,42,70,.09)}
+      .teacher-card-main{display:flex;align-items:center;gap:16px;min-width:0}
+      .teacher-card-avatar{width:76px;height:76px;flex:0 0 76px;border-radius:18px;overflow:hidden;background:#edf1f7;border:1px solid #e2e8f0}
+      .teacher-card-avatar img{width:100%;height:100%;object-fit:cover;display:block}
+      .teacher-card-identity{min-width:0;display:flex;flex-direction:column;gap:5px}
+      .teacher-card-name-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+      .teacher-card-name-row h3{margin:0;font-size:18px;line-height:1.25;color:#17233d}
+      .teacher-status-chip{font-size:11px;font-weight:700;text-transform:capitalize;color:#18734a;background:#eaf7ef;border:1px solid #ccebd7;border-radius:999px;padding:4px 8px}
+      .teacher-card-identity p{margin:0;color:#64748b;font-size:13px}
+      .teacher-card-mobile,.teacher-card-roll{font-size:12px;color:#475569}
+      .teacher-card-roll{font-weight:700;color:#b32643;letter-spacing:.2px}
+      .teacher-card-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #edf0f5;margin-top:18px;padding-top:15px}
+      .teacher-card-footer>div{display:flex;flex-direction:column;gap:2px}.teacher-card-footer>div strong{font-size:20px;color:#17233d}.teacher-card-footer>div span{font-size:12px;color:#64748b}
+      .teacher-batches-toggle{border:1px solid #d5ddeb;background:#f7f9fc;color:#1e293b;border-radius:10px;padding:9px 13px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:10px}.teacher-batches-toggle:hover{background:#edf2f8;border-color:#bac7d8}
+      .teacher-batches-toggle span{font-size:18px;line-height:12px}
+      .teacher-batch-list{display:grid;gap:10px;margin-top:15px}
+      .teacher-batch-card{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px;border:1px solid #e5eaf1;border-radius:13px;background:#fafbfd;min-width:0}
+      .teacher-batch-copy{min-width:0;display:flex;flex-direction:column;gap:4px}.teacher-batch-copy h4{margin:0;font-size:14px;color:#17233d}.teacher-batch-copy p{margin:0;color:#475569;font-size:12px}.teacher-batch-copy span{font-size:11px;color:#64748b;line-height:1.45}
+      .teacher-batch-action{display:flex;flex-direction:column;align-items:flex-end;gap:8px;flex:0 0 auto}.teacher-batch-action>span{font-size:12px;color:#64748b}.teacher-batch-action>span strong{color:#17233d}.teacher-batch-action button{border:0;background:#172b4d;color:#fff;border-radius:9px;padding:8px 11px;font-size:12px;font-weight:700;cursor:pointer}.teacher-batch-action button:hover{background:#243e68}
+      .teacher-no-batches{margin:0;padding:14px;background:#f8fafc;border-radius:10px;color:#64748b;font-size:13px}
+      .batch-students-modal{max-height:82vh;overflow:auto}.student-modal-backdrop{z-index:1000}
+      @media(max-width:520px){.teacher-directory-heading{align-items:flex-start}.teacher-directory-card{padding:15px}.teacher-card-avatar{width:62px;height:62px;flex-basis:62px;border-radius:15px}.teacher-batch-card{align-items:flex-start;flex-direction:column}.teacher-batch-action{width:100%;flex-direction:row;align-items:center;justify-content:space-between}}
+    `}</style>
     <footer>Lakshya Competitive Academy · LMS</footer>
   </>;
 }
