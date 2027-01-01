@@ -51,6 +51,8 @@ export default function App() {
   const [batchStudents, setBatchStudents] = useState([]);
   const [batchStudentsTarget, setBatchStudentsTarget] = useState(null);
   const [batchStudentsBusy, setBatchStudentsBusy] = useState(false);
+  const [expandedTeacherBatches, setExpandedTeacherBatches] = useState({});
+  const [userPhotoFile, setUserPhotoFile] = useState(null);
 
   const [reg, setReg] = useState({ full_name:"", address:"", email:"", password:"", batch_id:"" });
   const [userForm, setUserForm] = useState({ role:"student", full_name:"", address:"", email:"", password:"", batch_ids:[] });
@@ -100,7 +102,7 @@ export default function App() {
       setTeachersBusy(true);
       const { data: teacherRows, error: teacherError } = await sb
         .from("profiles")
-        .select("id,full_name,address,photo_url,approval_status,mobile")
+        .select("id,full_name,address,photo_url,approval_status,mobile,roll_no")
         .eq("role", "teacher")
         .order("full_name");
       if (teacherError) {
@@ -921,12 +923,26 @@ export default function App() {
   }
   async function createUser(e) {
     e.preventDefault(); setLoading(true); setMsg("");
+    let createdUserId = null;
     try {
+      if (!userPhotoFile) throw new Error("Please select a profile photo.");
+      if (!userPhotoFile.type.startsWith("image/")) throw new Error("Please select an image file.");
+      if (userPhotoFile.size > 5 * 1024 * 1024) throw new Error("Profile photo must be 5 MB or smaller.");
       const result = await invoke({ action:"create_user", ...userForm });
-      setMsg(result.message || "Account created successfully.");
+      createdUserId = result.user_id;
+      if (!createdUserId) throw new Error("Account created but user ID was not returned. Contact support before retrying.");
+      const compressed = await compressStudentPhoto(userPhotoFile);
+      const path = `${createdUserId}/${Date.now()}.webp`;
+      const { error: uploadError } = await sb.storage.from("student-photos").upload(path, compressed, { contentType:"image/webp", upsert:false });
+      if (uploadError) throw new Error(`Account created, but photo upload failed: ${uploadError.message}. Use the photo edit control to add it later.`);
+      const { data: publicData } = sb.storage.from("student-photos").getPublicUrl(path);
+      const { error: photoError } = await invoke({ action:"update_profile_photo", user_id:createdUserId, photo_url:publicData.publicUrl });
+      if (photoError) throw photoError;
+      setMsg(result.message || "Account and profile photo created successfully.");
       setUserForm({ role:"student", full_name:"", address:"", email:"", password:"", batch_ids:[] });
+      setUserPhotoFile(null);
       await loadDashboard();
-    } catch (err) { setMsg(err.message); }
+    } catch (err) { setMsg(err.message || "Account creation failed."); }
     finally { setLoading(false); }
   }
   async function reviewAdmission(student_id, decision) {
@@ -988,6 +1004,26 @@ export default function App() {
     } catch (err) { setMsg("Photo update failed: " + err.message); }
     finally { setPhotoBusy(false); }
   }
+
+  async function changeTeacherPhoto(teacher, file) {
+    if (!file || profile?.role !== "admin") return;
+    setPhotoBusy(true); setMsg("");
+    try {
+      const compressed = await compressStudentPhoto(file);
+      const path = `${teacher.id}/${Date.now()}.webp`;
+      const { error: uploadError } = await sb.storage.from("student-photos").upload(path, compressed, { contentType:"image/webp", upsert:false });
+      if (uploadError) throw uploadError;
+      const { data: publicData } = sb.storage.from("student-photos").getPublicUrl(path);
+      const { error: updateError } = await invoke({ action:"update_profile_photo", user_id:teacher.id, photo_url:publicData.publicUrl });
+      if (updateError) throw updateError;
+      const oldPath = teacher.photo_url?.includes("/student-photos/") ? teacher.photo_url.split("/student-photos/")[1].split("?")[0] : null;
+      if (oldPath) await sb.storage.from("student-photos").remove([decodeURIComponent(oldPath)]);
+      setTeacherCards(old => old.map(item => item.id === teacher.id ? { ...item, photo_url:publicData.publicUrl } : item));
+      setMsg("Teacher photo updated successfully.");
+    } catch (err) { setMsg("Teacher photo update failed: " + err.message); }
+    finally { setPhotoBusy(false); }
+  }
+
 
   function openStudentEdit(student) {
     setEditingStudent(student);
@@ -1326,6 +1362,8 @@ export default function App() {
           <label>Address<input value={userForm.address} onChange={e=>setUserForm({...userForm,address:e.target.value})} required /></label>
           <label>Email<input type="email" value={userForm.email} onChange={e=>setUserForm({...userForm,email:e.target.value})} required /></label>
           <label>Temporary password (minimum 8 characters)<input type="password" minLength="8" value={userForm.password} onChange={e=>setUserForm({...userForm,password:e.target.value})} required /></label>
+          <label>Profile photo (required)<input type="file" accept="image/*" onChange={e=>setUserPhotoFile(e.target.files?.[0] || null)} required /></label>
+          {userPhotoFile && <p className="small-muted">Selected photo: {userPhotoFile.name}</p>}
           <label>Assign batch(es)</label>
           <div className="batch-check-grid">{batches.map(b=><label className="batch-check" key={b.id}><input type="checkbox" checked={userForm.batch_ids.includes(b.id)} onChange={()=>toggleBatch(b.id)} />{b.name} — {b.subject}</label>)}</div>
           <button className="primary" disabled={loading || !batches.length}>Create Account</button>
@@ -1447,18 +1485,24 @@ export default function App() {
 
       {tab==="Teachers" && isAdmin && <>
         <div className="student-heading-row">
-          <div><h3>Teachers Directory</h3><p className="small-muted">Each teacher's assigned batches, class timing and enrolled student count.</p></div>
+          <div><h3>Teachers Directory</h3><p className="small-muted">Open each teacher's assigned batches to view class timing and enrolled students.</p></div>
           <span className="student-roll-number">{teacherCards.length} Teacher(s)</span>
         </div>
         {teachersBusy ? <p>Loading teachers...</p> : teacherCards.length ? <div className="student-cards-grid">
           {teacherCards.map(teacher => <article className="student-profile-card teacher-profile-card" key={teacher.id}>
-            <div className="student-photo-wrap"><img className="student-profile-photo" src={teacher.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(teacher.full_name || "Teacher")}&background=e8edf5&color=17233d&size=160`} alt={`${teacher.full_name} profile`} /></div>
+            <div className="student-photo-wrap"><img className="student-profile-photo" src={teacher.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(teacher.full_name || "Teacher")}&background=e8edf5&color=17233d&size=160`} alt={`${teacher.full_name} profile`} />
+              <label className="photo-edit-pen" title="Change teacher photo">✎<input type="file" accept="image/*" disabled={photoBusy} onChange={e=>{const file=e.target.files?.[0]; if(file) changeTeacherPhoto(teacher,file); e.target.value="";}} /></label>
+            </div>
             <div className="student-profile-info">
               <h3>{teacher.full_name}</h3>
               <p>{teacher.address || "Address not added"}</p>
+              <span className="student-roll-number">Teacher Roll No.: {teacher.roll_no || "Not assigned"}</span>
               {teacher.mobile && <span>Mobile: {teacher.mobile}</span>}
               <span className="student-approval">Status: {teacher.approval_status || "approved"}</span>
-              <div className="teacher-assigned-batches"><b>Assigned Batches ({teacher.batches.length})</b>
+              <button type="button" className="primary" onClick={()=>setExpandedTeacherBatches(old=>({...old,[teacher.id]:!old[teacher.id]}))}>
+                {expandedTeacherBatches[teacher.id] ? "Hide Batches" : `See Batches (${teacher.batches.length})`}
+              </button>
+              {expandedTeacherBatches[teacher.id] && <div className="teacher-assigned-batches">
                 {teacher.batches.length ? teacher.batches.map(batch => <div className="teacher-batch-detail" key={batch.id}>
                   <strong>{batch.name}</strong>
                   <span>{batch.subject || "Subject not added"}</span>
@@ -1466,12 +1510,11 @@ export default function App() {
                   <span><b>{batch.student_count}</b> student(s)</span>
                   <button type="button" onClick={() => openBatchStudents(batch)}>See Students</button>
                 </div>) : <em>No batches assigned.</em>}
-              </div>
+              </div>}
             </div>
           </article>)}
         </div> : <p className="student-empty-result">No teachers found.</p>}
       </>}
-
       {tab==="Students" && (isAdmin || profile.role==="teacher") && <>
         <div className="student-heading-row">
           <div><h3>{isAdmin?"Registered Students":"Students in My Assigned Batches"}</h3><p className="small-muted">Search by roll number to find and highlight a student.</p></div>
