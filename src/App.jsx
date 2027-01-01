@@ -28,6 +28,8 @@ export default function App() {
   const [batches, setBatches] = useState([]);
   const [publicBatches, setPublicBatches] = useState([]);
   const [allStudents, setAllStudents] = useState([]);
+  const [teacherCards, setTeacherCards] = useState([]);
+  const [teachersBusy, setTeachersBusy] = useState(false);
   const [students, setStudents] = useState([]);
   const [pending, setPending] = useState([]);
   const [selectedBatch, setSelectedBatch] = useState("");
@@ -90,6 +92,70 @@ export default function App() {
     const timer = setInterval(() => setLiveClock(new Date()), 15000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (tab !== "Teachers" || profile?.role !== "admin" || !sb) return;
+    let cancelled = false;
+    (async () => {
+      setTeachersBusy(true);
+      const { data: teacherRows, error: teacherError } = await sb
+        .from("profiles")
+        .select("id,full_name,address,photo_url,approval_status,mobile")
+        .eq("role", "teacher")
+        .order("full_name");
+      if (teacherError) {
+        if (!cancelled) setMsg("Teacher list error: " + teacherError.message);
+        if (!cancelled) setTeachersBusy(false);
+        return;
+      }
+      const teachers = teacherRows || [];
+      const teacherIds = teachers.map(t => t.id);
+      let assignments = [];
+      if (teacherIds.length) {
+        const { data, error } = await sb.from("teacher_batches")
+          .select("teacher_id,batch_id").in("teacher_id", teacherIds);
+        if (error) {
+          if (!cancelled) setMsg("Teacher batch assignment error: " + error.message);
+          if (!cancelled) setTeachersBusy(false);
+          return;
+        }
+        assignments = data || [];
+      }
+      const batchIds = [...new Set(assignments.map(a => a.batch_id))];
+      let batchRows = [];
+      if (batchIds.length) {
+        const { data, error } = await sb.from("batches")
+          .select("id,name,subject,class_days,start_time,end_time,active,archived_at")
+          .in("id", batchIds);
+        if (error) {
+          if (!cancelled) setMsg("Assigned batch details error: " + error.message);
+          if (!cancelled) setTeachersBusy(false);
+          return;
+        }
+        batchRows = data || [];
+      }
+      const counts = {};
+      if (batchIds.length) {
+        const { data, error } = await sb.from("enrollments").select("batch_id,student_id").in("batch_id", batchIds);
+        if (error) {
+          if (!cancelled) setMsg("Batch student count error: " + error.message);
+          if (!cancelled) setTeachersBusy(false);
+          return;
+        }
+        (data || []).forEach(row => { counts[row.batch_id] = (counts[row.batch_id] || 0) + 1; });
+      }
+      const byId = Object.fromEntries(batchRows.map(b => [b.id, b]));
+      const result = teachers.map(teacher => ({
+        ...teacher,
+        batches: assignments.filter(a => a.teacher_id === teacher.id)
+          .map(a => byId[a.batch_id]).filter(Boolean)
+          .map(batch => ({ ...batch, student_count: counts[batch.id] || 0 }))
+      }));
+      if (!cancelled) setTeacherCards(result);
+      if (!cancelled) setTeachersBusy(false);
+    })();
+    return () => { cancelled = true; };
+  }, [tab, profile]);
 
   useEffect(() => {
     const query = studentSearch.trim().toLowerCase();
@@ -1085,7 +1151,7 @@ export default function App() {
     ? allStudents.filter(student => String(student.roll_no || "").toLowerCase().includes(searchValue))
     : allStudents;
   const nav = isAdmin
-    ? ["Overview","Batches","Courses","Notice","Students","User Management","Admissions","Rejected Candidates","Refunded","Attendance","Live Class","Notes","Tests","Fees"]
+    ? ["Overview","Batches","Courses","Notice","Students","Teachers","User Management","Admissions","Rejected Candidates","Refunded","Attendance","Live Class","Notes","Tests","Fees"]
     : profile.role === "teacher"
       ? ["Overview","Batches","Students","User Management","Attendance","Live Class","Notes","Tests"]
       : ["Overview","Batches","Notice","Live Class","Notes","Tests","Apply New Course","Payment"];
@@ -1300,7 +1366,61 @@ export default function App() {
         {courseApplications.length ? courseApplications.map(application=><article key={application.id}><b>{application.student?.full_name || "Student"}</b><p>Course: {application.course?.name || "Course"}</p><p className="small-muted">These applications were created before course-payment integration. Review payment requests above for new applications.</p></article>) : <p className="empty-attendance">No legacy course applications.</p>}
       </>} 
 
-      {rejectionTarget && isAdmin && <div className="student-modal-backdrop"><div className="student-edit-modal"><h3>Rejection Reason</h3><p>Enter the reason for rejecting {rejectionTarget.student?.full_name || "this payment"}'s {rejectionTarget.purpose === "registration" ? "registration payment" : "course payment"}.</p><form onSubmit={e=>{e.preventDefault();reviewPayment(rejectionTarget.id,"rejected",rejectionReason);}}><label>Reason<textarea rows="4" value={rejectionReason} onChange={e=>setRejectionReason(e.target.value)} required minLength={3} placeholder="Write a clear reason for rejection..." /></label><div className="inline-actions"><button className="danger" disabled={loading || rejectionReason.trim().length<3}>Confirm Reject</button><button type="button" onClick={()=>{setRejectionTarget(null);setRejectionReason("");}}>Cancel</button></div></form></div></div>}
+      {rejectionTarget && isAdmin && <div
+        role="presentation"
+        onClick={(e)=>{ if(e.target===e.currentTarget){setRejectionTarget(null);setRejectionReason("");} }}
+        style={{
+          position:"fixed", inset:0, zIndex:2147483000,
+          display:"flex", alignItems:"center", justifyContent:"center",
+          padding:"16px", boxSizing:"border-box",
+          background:"rgba(15,23,42,.72)", overflowY:"auto",
+          WebkitOverflowScrolling:"touch"
+        }}
+      >
+        <section
+          role="dialog" aria-modal="true" aria-labelledby="rejection-dialog-title"
+          style={{
+            width:"100%", maxWidth:"480px", maxHeight:"calc(100dvh - 32px)",
+            overflowY:"auto", boxSizing:"border-box",
+            background:"#ffffff", color:"#172033", borderRadius:"14px",
+            padding:"20px", boxShadow:"0 20px 60px rgba(0,0,0,.3)",
+            margin:"auto"
+          }}
+        >
+          <h3 id="rejection-dialog-title" style={{margin:"0 0 10px",fontSize:"20px"}}>Rejection Reason</h3>
+          <p style={{lineHeight:1.5,margin:"0 0 16px"}}>
+            Enter the reason for rejecting {rejectionTarget.student?.full_name || "this payment"}'s {rejectionTarget.purpose === "registration" ? "registration payment" : "course payment"}.
+          </p>
+          <form onSubmit={e=>{e.preventDefault();reviewPayment(rejectionTarget.id,"rejected",rejectionReason);}}>
+            <label style={{display:"block",fontWeight:600,marginBottom:"8px"}} htmlFor="payment-rejection-reason">Reason</label>
+            <textarea
+              id="payment-rejection-reason" rows={5} value={rejectionReason}
+              onChange={e=>setRejectionReason(e.target.value)}
+              required minLength={3} maxLength={1000}
+              placeholder="Write a clear reason for rejection..."
+              autoFocus
+              style={{
+                display:"block", width:"100%", minHeight:"120px",
+                boxSizing:"border-box", padding:"12px", margin:"0 0 16px",
+                border:"1px solid #cbd5e1", borderRadius:"9px",
+                background:"#fff", color:"#172033", fontSize:"16px",
+                lineHeight:1.5, resize:"vertical", WebkitAppearance:"none"
+              }}
+            />
+            <div style={{display:"flex",flexWrap:"wrap",gap:"10px"}}>
+              <button type="submit" className="danger" disabled={loading || rejectionReason.trim().length<3}
+                style={{minHeight:"44px",flex:"1 1 160px",padding:"10px 14px"}}>
+                {loading ? "Submitting..." : "Confirm Reject"}
+              </button>
+              <button type="button" onClick={()=>{setRejectionTarget(null);setRejectionReason("");}}
+                style={{minHeight:"44px",flex:"1 1 100px",padding:"10px 14px"}}>
+                Cancel
+              </button>
+            </div>
+            <p style={{fontSize:"12px",color:"#64748b",margin:"12px 0 0"}}>A reason of at least 3 characters is required.</p>
+          </form>
+        </section>
+      </div>}
 
       {tab==="Rejected Candidates" && isAdmin && <>
         <h3>Rejected Candidates & Refund Requests</h3>
@@ -1323,6 +1443,33 @@ export default function App() {
           {payment.purpose === "course" && <p><b>Course:</b> {payment.course?.name || "Course details unavailable"} · {(payment.course?.class_days || []).join(", ")} · {payment.course?.start_time?.slice(0,5) || ""}–{payment.course?.end_time?.slice(0,5) || ""}</p>}
           <p>Refund returned: {payment.refund_returned_at ? new Date(payment.refund_returned_at).toLocaleString() : "—"}</p>
         </article>) : <p>No returned payments yet.</p>}
+      </>}
+
+      {tab==="Teachers" && isAdmin && <>
+        <div className="student-heading-row">
+          <div><h3>Teachers Directory</h3><p className="small-muted">Each teacher's assigned batches, class timing and enrolled student count.</p></div>
+          <span className="student-roll-number">{teacherCards.length} Teacher(s)</span>
+        </div>
+        {teachersBusy ? <p>Loading teachers...</p> : teacherCards.length ? <div className="student-cards-grid">
+          {teacherCards.map(teacher => <article className="student-profile-card teacher-profile-card" key={teacher.id}>
+            <div className="student-photo-wrap"><img className="student-profile-photo" src={teacher.photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(teacher.full_name || "Teacher")}&background=e8edf5&color=17233d&size=160`} alt={`${teacher.full_name} profile`} /></div>
+            <div className="student-profile-info">
+              <h3>{teacher.full_name}</h3>
+              <p>{teacher.address || "Address not added"}</p>
+              {teacher.mobile && <span>Mobile: {teacher.mobile}</span>}
+              <span className="student-approval">Status: {teacher.approval_status || "approved"}</span>
+              <div className="teacher-assigned-batches"><b>Assigned Batches ({teacher.batches.length})</b>
+                {teacher.batches.length ? teacher.batches.map(batch => <div className="teacher-batch-detail" key={batch.id}>
+                  <strong>{batch.name}</strong>
+                  <span>{batch.subject || "Subject not added"}</span>
+                  <span>{(batch.class_days || []).join(", ") || "Days not set"} · {batch.start_time?.slice(0,5) || "--:--"}–{batch.end_time?.slice(0,5) || "--:--"}</span>
+                  <span><b>{batch.student_count}</b> student(s)</span>
+                  <button type="button" onClick={() => openBatchStudents(batch)}>See Students</button>
+                </div>) : <em>No batches assigned.</em>}
+              </div>
+            </div>
+          </article>)}
+        </div> : <p className="student-empty-result">No teachers found.</p>}
       </>}
 
       {tab==="Students" && (isAdmin || profile.role==="teacher") && <>
